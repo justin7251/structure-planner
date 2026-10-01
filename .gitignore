@@ -5,6 +5,9 @@ node_modules/
 .next/
 out/
 
+# TypeScript build cache
+*.tsbuildinfo
+
 # Environment variables
 .env.local
 .env.*.local
@@ -21,3 +24,4 @@ out/
 # Local/editor files
 .vscode/
 .idea/
+.planner-check/
