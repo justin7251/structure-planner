@@ -6,6 +6,7 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithRedirect,
+  signInWithPopup,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -90,14 +91,23 @@ function consumeRedirectPending(): boolean {
 }
 
 function mapSignInError(error: unknown): SignInOutcome {
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'this domain';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
   switch (errorCode(error)) {
     case 'auth/unauthorized-domain':
       return {
         kind: 'error',
         message: "This domain isn't authorized for Google sign-in.",
-        hint: `Firebase Console → Authentication → Settings → Authorized domains → add "${origin}".`,
+        hint: `Firebase Console → Authentication → Settings → Authorized domains → add "${hostname}".`,
       };
+    case 'auth/popup-blocked':
+      return {
+        kind: 'error',
+        message: 'The Google sign-in window was blocked.',
+        hint: 'Allow popups for this localhost site, then press Sign in with Google again.',
+      };
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return { kind: 'error', message: 'Google sign-in was cancelled.', hint: 'Press Sign in with Google to try again.' };
     case 'auth/operation-not-allowed':
       return {
         kind: 'error',
@@ -133,10 +143,9 @@ function mapSignInError(error: unknown): SignInOutcome {
 }
 
 /**
- * Kick off Google sign-in. Redirect-only by design: popups are blocked or
- * break silently in installed PWAs, iOS Safari, and supervised (Family Link)
- * browsers — the full-page redirect works in all of them and funnels every
- * failure through one consistent error path (watchAuth + the pending flag).
+ * Hosted apps retain redirect sign-in for PWA compatibility. Loopback hosts
+ * use a popup because their Firebase auth helper is on another domain and
+ * redirect recovery can fail when browsers partition third-party storage.
  */
 export async function startGoogleSignIn(): Promise<SignInOutcome> {
   const auth = getFirebaseAuth();
@@ -144,6 +153,19 @@ export async function startGoogleSignIn(): Promise<SignInOutcome> {
   // Always show the account chooser — avoids silent re-auth of a stale
   // account after sign-out, and lets multi-account users pick correctly.
   provider.setCustomParameters({ prompt: 'select_account' });
+
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+  const localHost = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  if (localHost) {
+    consumeRedirectPending();
+    try {
+      await signInWithPopup(auth, provider);
+      return null;
+    } catch (error) {
+      console.error('[auth] Google popup sign-in failed:', error);
+      return withCode(mapSignInError(error), error);
+    }
+  }
 
   markRedirectPending();
   try {
@@ -275,21 +297,21 @@ export function watchAuth(handlers: {
   const { onUser, onRedirectSignIn, onRedirectError } = handlers;
 
   getRedirectResult(auth)
-    .then((credential) => {
+    .then(async (credential) => {
+      await auth.authStateReady();
       const wasPending = consumeRedirectPending();
       if (credential?.user) {
         onRedirectSignIn?.(toAuthUser(credential.user));
         return;
       }
-      // Navigated to Google and back with no signed-in session: the flow was
-      // aborted (window closed / Back pressed) or Google refused the account
-      // (typical for supervised child accounts). Never stay silent — the user
+      // A missing redirect result does not prove an account restriction.
+      // Wait for persisted auth restoration before reporting failure. Never stay silent — the user
       // would otherwise just see the landing page with no explanation.
-      if (wasPending && onRedirectError) {
+      if (wasPending && !auth.currentUser && onRedirectError) {
         onRedirectError({
           kind: 'error',
           message: 'Google sent you back without signing in.',
-          hint: "Google came back with no signed-in session — the flow was cancelled, or Google refused this account. Supervised child accounts (Family Link) often can't sign in to third-party apps until a parent approves it. Use the Email tab below instead — it works for child accounts too.",
+          hint: "The redirect returned without a session. Browser storage restrictions or a cancelled sign-in can cause this. Try signing in again; for local development, allow the Google sign-in popup.",
         });
       }
     })

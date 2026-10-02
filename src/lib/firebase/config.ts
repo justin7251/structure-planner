@@ -20,9 +20,27 @@ import { getAuth, type Auth } from 'firebase/auth';
  *   7. Authentication → Settings → Authorized domains → add the domain
  *      the app is opened from (shown inside the Settings → Account card)
  */
+const configuredAuthDomain = process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN ?? '';
+
+/**
+ * Use the serving domain as `authDomain` when it is a Firebase Hosting
+ * `*.web.app` origin. `signInWithRedirect` talks to `<authDomain>/__/auth/*`
+ * through a cross-origin iframe, which modern browsers (Chrome M115+,
+ * Safari 16.1+, Firefox 109+) block because it relies on third-party storage.
+ * Pointing `authDomain` at the origin that serves the app keeps that iframe
+ * same-origin, so redirect sign-in works on `*.web.app` too — not just on
+ * `*.firebaseapp.com` (which is same-origin there by default).
+ * https://firebase.google.com/docs/auth/web/redirect-best-practices
+ */
+function authDomainForHost(): string {
+  if (typeof window === 'undefined') return configuredAuthDomain;
+  const host = window.location.hostname;
+  return /\.web\.app$/i.test(host) ? host : configuredAuthDomain;
+}
+
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY ?? '',
-  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN ?? '',
+  authDomain: configuredAuthDomain,
   projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ?? '',
   storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET ?? '',
   messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID ?? '',
@@ -42,7 +60,11 @@ let auth: Auth | null = null;
 let db: Firestore | null = null;
 
 function ensureApp(): FirebaseApp {
-  if (!app) app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+  if (!app) {
+    app = getApps().length
+      ? getApp()
+      : initializeApp({ ...firebaseConfig, authDomain: authDomainForHost() });
+  }
   return app;
 }
 

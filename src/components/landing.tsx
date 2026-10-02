@@ -54,7 +54,7 @@ function useGoogleLogin() {
   const login = async () => {
     if (!isFirebaseConfigured) {
       toast.info('Google sign-in needs a Firebase project', {
-        description: 'Open Settings → Account inside the app for the 2-minute setup guide. The demo works right now.',
+        description: 'Open Settings → Account inside the app for the 2-minute setup guide. The planner works without an account.',
         duration: 8000,
       });
       return;
@@ -62,7 +62,7 @@ function useGoogleLogin() {
     setBusy(true);
     try {
       const outcome = await startGoogleSignIn();
-      if (!outcome) return; // defensive — redirect flow always reports an outcome
+      if (!outcome) return; // Popup completed; the auth listener opens the app.
       if (outcome.kind === 'redirect') {
         toast('Opening Google sign-in…', { icon: '🔐' });
         return; // page navigates; keep the button busy
@@ -109,7 +109,7 @@ function LoginButton({
         'group inline-flex items-center justify-center gap-2.5 rounded-full font-semibold shadow-lg transition-all active:scale-[0.98] disabled:opacity-70',
         tone === 'primary'
           ? 'bg-primary text-primary-foreground shadow-primary/30 hover:brightness-105'
-          : 'bg-white text-[#c14f3f] shadow-black/10 hover:brightness-105',
+          : 'bg-background text-foreground shadow-black/10 hover:brightness-105',
         size === 'lg' ? 'h-12 px-7 text-[15px]' : 'h-10 px-5 text-sm',
         className,
       )}
@@ -118,7 +118,7 @@ function LoginButton({
         <span
           className={cn(
             'size-4 animate-spin rounded-full border-2',
-            tone === 'primary' ? 'border-white/40 border-t-white' : 'border-[#c14f3f]/30 border-t-[#c14f3f]',
+            'border-current/25 border-t-current',
           )}
           aria-hidden
         />
@@ -141,7 +141,7 @@ function DemoButton({ size = 'lg', testid = 'landing-demo-btn' }: { size?: 'lg' 
         size === 'lg' ? 'h-12 px-7 text-[15px]' : 'h-10 px-5 text-sm',
       )}
     >
-      Try the live demo
+      Open planner
       <ArrowRight className="size-4" aria-hidden />
     </button>
   );
@@ -255,7 +255,7 @@ function EmailAuthPanel() {
     if (isFirebaseConfigured) return true;
     toast.info('Sign-in needs a Firebase project', {
       description:
-        'Open Settings → Account inside the app for the 2-minute setup guide. The demo works right now.',
+        'Open Settings → Account inside the app for the 2-minute setup guide. The planner works without an account.',
       duration: 8000,
     });
     return false;
@@ -414,107 +414,16 @@ function EmailAuthPanel() {
 
 // ── phone mockup ──────────────────────────────────────────────────────────
 
-const MOCK_BLOCKS = [
-  { title: 'Deep work — product deck', time: '09:00 – 10:30', top: 40, height: 96, hex: '#6e96b8', lane: 0 },
-  { title: 'Gym session', time: '09:00 – 09:45', top: 40, height: 56, hex: '#9c8bd9', lane: 1 },
-  { title: 'Inbox zero', time: '12:30 – 14:00', top: 168, height: 96, hex: '#7dc57d', lane: 0 },
-  { title: 'Lunch walk', time: '13:00 – 13:30', top: 200, height: 44, hex: '#f09a54', lane: 1 },
-];
-
 function PhoneMockup() {
   return (
-    <div className="relative mx-auto w-[300px]" aria-hidden>
-      {/* pastel blobs */}
-      <div className="absolute -left-16 -top-10 size-44 rounded-full bg-[#ee8172]/30 blur-3xl" />
-      <div className="absolute -right-14 top-40 size-40 rounded-full bg-[#5fbfb0]/30 blur-3xl" />
-      <div className="absolute -bottom-8 left-10 size-36 rounded-full bg-[#9c8bd9]/30 blur-3xl" />
-
-      {/* floating chips */}
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.5, duration: 0.5 }}
-        className="absolute -right-8 top-24 z-20 rounded-2xl border bg-card/95 px-3.5 py-2 shadow-xl backdrop-blur"
-      >
-        <p className="flex items-center gap-1.5 text-[11px] font-bold text-foreground">
-          <span className="size-2 animate-pulse rounded-full bg-[#ee8172]" />
-          23:14 left
-        </p>
-        <p className="text-[10px] text-muted-foreground">Deep work · running</p>
-      </motion.div>
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.7, duration: 0.5 }}
-        className="absolute -left-10 bottom-24 z-20 rounded-2xl border bg-card/95 px-3.5 py-2 shadow-xl backdrop-blur"
-      >
-        <p className="flex items-center gap-1.5 text-[11px] font-bold text-[#3d7f46] dark:text-[#a8dca8]">
-          <BadgeCheck className="size-3.5" aria-hidden />
-          Excellent
-        </p>
-        <p className="text-[10px] text-muted-foreground">12m ahead of plan</p>
-      </motion.div>
-
-      {/* phone body */}
-      <div className="relative z-10 rounded-[2.6rem] border-[6px] border-foreground/90 bg-background shadow-2xl">
-        <div className="overflow-hidden rounded-[2.1rem]">
-          {/* status bar */}
-          <div className="flex items-center justify-between px-6 pb-1 pt-3 text-[10px] font-semibold text-muted-foreground">
-            <span>9:41</span>
-            <span className="h-3.5 w-14 rounded-full bg-foreground/90" />
-            <span className="flex gap-1">
-              <span className="h-2 w-3.5 rounded-[2px] bg-foreground/70" />
-              <span className="h-2 w-2 rounded-[2px] bg-foreground/70" />
-            </span>
-          </div>
-          {/* date header */}
-          <div className="px-4 pt-2">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">Plan</p>
-            <p className="text-lg font-bold tracking-tight">Today · 14 March</p>
-            <div className="mt-2 flex justify-between px-0.5">
-              {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((d, i) => (
-                <div key={i} className="flex flex-col items-center gap-1">
-                  <span className={cn('text-[9px]', i === 5 ? 'font-bold text-[#ee8172]' : 'text-muted-foreground')}>{d}</span>
-                  <span
-                    className={cn(
-                      'grid size-5 place-items-center rounded-full text-[9px] font-semibold',
-                      i === 5 ? 'bg-[#ee8172] text-white' : 'text-muted-foreground/70',
-                    )}
-                  >
-                    {9 + i}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-          {/* mini timeline */}
-          <div className="relative mx-3 mb-4 mt-3 h-[300px] rounded-2xl bg-muted/50 p-2">
-            {MOCK_BLOCKS.map((b) => (
-              <div
-                key={b.title}
-                className={cn('absolute rounded-xl border px-2 py-1', b.lane === 1 ? 'w-[46%] right-2' : 'w-[52%] left-2')}
-                style={{ top: b.top, height: b.height, backgroundColor: `${b.hex}2e`, borderColor: `${b.hex}96` }}
-              >
-                <p className="truncate text-[9px] font-bold" style={{ color: b.hex }}>
-                  {b.title}
-                </p>
-                <p className="mt-0.5 text-[8px] text-muted-foreground">{b.time}</p>
-              </div>
-            ))}
-            {/* now line */}
-            <div className="absolute inset-x-2 top-[150px] flex items-center gap-1">
-              <span className="size-1.5 rounded-full bg-[#ee8172]" />
-              <span className="h-px flex-1 bg-[#ee8172]" />
-              <span className="rounded-full bg-[#ee8172] px-1.5 py-px text-[8px] font-bold text-white">now</span>
-            </div>
-          </div>
-        </div>
-      </div>
+    <div className="mx-auto w-full max-w-sm space-y-4 rounded-[2rem] border bg-card p-6 shadow-xl">
+      <p className="text-xs font-semibold uppercase tracking-wider text-primary">Plan your way</p>
+      <div className="rounded-2xl border p-5"><h2 className="text-lg font-bold">Quick & easy</h2><p className="mt-2 text-sm text-muted-foreground">Capture a clear action and get started.</p></div>
+      <div className="rounded-2xl border p-5"><h2 className="text-lg font-bold">Thoughtful planning</h2><p className="mt-2 text-sm text-muted-foreground">Choose an outcome. Break it into steps. Focus on the next action.</p></div>
+      <p className="text-sm text-muted-foreground">See what you achieved, one day at a time.</p>
     </div>
   );
 }
-
-// ── sections ──────────────────────────────────────────────────────────────
 
 const FEATURES = [
   {
@@ -532,14 +441,14 @@ const FEATURES = [
   {
     icon: BadgeCheck,
     hex: '#7dc57d',
-    title: 'Ratings you can trust',
-    body: 'The app suggests Excellent, Bad, or Lazy from your real numbers — you confirm or override, and the suggestion is always preserved.',
+    title: 'Outcomes you can see',
+    body: 'Define what finished looks like, break larger tasks into manageable steps, and keep a record of what you achieved.',
   },
   {
     icon: ChartNoAxesColumn,
     hex: '#9c8bd9',
-    title: 'Insights that bite',
-    body: 'A 14-day trend of your estimate ratio shows exactly when your "one hour" quietly means ninety minutes.',
+    title: 'Insights into your progress',
+    body: 'Review completed tasks, important outcomes, and the time you spent. Use what you learn to plan your next week.',
   },
   {
     icon: WifiOff,
@@ -559,7 +468,7 @@ const STEPS = [
   {
     n: '1',
     title: 'Plan',
-    body: 'Drop tasks onto the timeline with a color, a glyph, and an honest estimate of how long they should take.',
+    body: 'Capture a quick action, or define an outcome and break larger work into small steps. Fit the plan to your available time.',
   },
   {
     n: '2',
@@ -569,7 +478,7 @@ const STEPS = [
   {
     n: '3',
     title: 'Reflect',
-    body: 'Stop, read the suggestion, confirm or override it. Watch your over-plan ratio shrink week over week.',
+    body: 'Record what you finished, preserve partial progress, and see your achievements across the week.',
   },
 ];
 
@@ -624,7 +533,7 @@ export function Landing() {
               <EmailAuthPanel />
               <SignInErrorCard />
               <p className="mt-4 text-xs text-muted-foreground">
-                The demo runs entirely on this device — no account needed. Sign in to sync via your
+                The planner works entirely on this device — no account needed. Sign in to sync via your
                 own Firebase + Firestore.
               </p>
             </motion.div>
@@ -698,59 +607,32 @@ export function Landing() {
         </section>
 
         {/* ── insights band ────────────────────────────────────── */}
-        <section className="px-4 py-10 sm:px-6" aria-label="Insights preview">
-          <motion.div
-            {...fadeUp}
-            className="mx-auto max-w-5xl rounded-[2.5rem] bg-[#1d1c22] px-6 py-14 text-white sm:px-12"
-          >
-            <div className="mx-auto max-w-2xl text-center">
-              <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">
-                Two weeks in, you&apos;ll see yourself clearly
-              </h2>
-              <p className="mt-3 text-sm text-white/70 sm:text-base">
-                The app doesn&apos;t flatter you. It counts. Numbers below come from the built-in
-                demo dataset — reset anytime for a fresh start.
-              </p>
-            </div>
-            <dl className="mt-10 grid gap-8 text-center sm:grid-cols-3">
-              {[
-                { v: '1.08×', k: 'average actual-vs-planned ratio across 97 demo sessions' },
-                { v: '29h 7m', k: 'honest tracked time in the two demo weeks' },
-                { v: '3 taps', k: 'from stopping the timer to a confirmed reflection' },
-              ].map((s) => (
-                <div key={s.v}>
-                  <dt className="sr-only">{s.k}</dt>
-                  <dd>
-                    <span className="block text-4xl font-extrabold tracking-tight text-[#f5a899] sm:text-5xl">
-                      {s.v}
-                    </span>
-                    <span className="mt-2 block text-xs leading-relaxed text-white/65">{s.k}</span>
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </motion.div>
+        <section className="px-4 py-10 sm:px-6" aria-label="Achievements">
+          <div className="mx-auto max-w-5xl rounded-[2rem] border bg-card px-6 py-12 text-center">
+            <h2 className="text-3xl font-bold">Make your progress visible</h2>
+            <p className="mx-auto mt-4 max-w-xl text-sm text-muted-foreground">Keep a record of completed work, the outcomes you achieved, and the time you spent. Build your next plan from what you learned.</p>
+          </div>
         </section>
 
         {/* ── final CTA ────────────────────────────────────────── */}
         <section className="px-4 py-20 sm:px-6">
           <motion.div
             {...fadeUp}
-            className="relative mx-auto max-w-3xl overflow-hidden rounded-[2.5rem] bg-gradient-to-br from-[#ee8172] to-[#e58bb4] px-6 py-14 text-center text-white shadow-xl shadow-primary/20 sm:px-12"
+            className="relative mx-auto max-w-3xl overflow-hidden rounded-[2.5rem] bg-primary px-6 py-14 text-center text-primary-foreground shadow-xl shadow-primary/20 sm:px-12"
           >
             <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">
               Start your most honest week yet
             </h2>
-            <p className="mx-auto mt-3 max-w-md text-sm text-white/85 sm:text-base">
+            <p className="mx-auto mt-3 max-w-md text-sm text-primary-foreground/85 sm:text-base">
               Plan tomorrow in two minutes tonight. Your future estimates will thank you.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <LoginButton tone="white" />
               <button
                 onClick={() => useAppStore.getState().enterApp()}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-full border border-white/50 px-7 text-[15px] font-semibold text-white transition-all hover:bg-white/10 active:scale-[0.98]"
+                className="inline-flex h-12 items-center justify-center gap-2 rounded-full border border-primary-foreground/50 px-7 text-[15px] font-semibold transition-all hover:bg-primary-foreground/10 active:scale-[0.98]"
               >
-                Try the demo
+                Open planner
                 <ArrowRight className="size-4" aria-hidden />
               </button>
             </div>
