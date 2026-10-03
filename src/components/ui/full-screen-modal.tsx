@@ -47,8 +47,9 @@ function ModalClose({
 function ModalContent({
   className,
   children,
+  variant = 'fullscreen',
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Content>) {
+}: React.ComponentProps<typeof DialogPrimitive.Content> & { variant?: 'fullscreen' | 'overlay' }) {
   return (
     <DialogPrimitive.Portal data-slot="modal-portal">
       <DialogPrimitive.Overlay
@@ -62,7 +63,10 @@ function ModalContent({
       <DialogPrimitive.Content
         data-slot="modal-content"
         className={cn(
-          'bg-background fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden',
+          'bg-background fixed z-50 flex flex-col overflow-hidden',
+          variant === 'overlay'
+            ? 'left-1/2 top-1/2 max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border shadow-2xl'
+            : 'inset-0 h-[100dvh] w-full',
           // Fade only — never translate/scale, so nothing can jump when
           // the keyboard or the browser chrome resizes the viewport.
           'data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0',

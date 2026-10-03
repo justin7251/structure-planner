@@ -37,7 +37,7 @@ export function RatingSheet() {
 
   return (
     <FullScreenModal open={open} onOpenChange={(o) => !o && closeRatingSheet()}>
-      <ModalContent data-testid="rating-sheet">
+      <ModalContent variant="overlay" className="h-[min(44rem,calc(100dvh-2rem))]" data-testid="rating-sheet">
         <div className="mx-auto min-h-0 w-full max-w-md flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(env(safe-area-inset-bottom),1rem)] pt-[max(env(safe-area-inset-top),1.5rem)]">
           <ModalHeader className="p-0 text-left">
             <ModalTitle className="text-lg">
