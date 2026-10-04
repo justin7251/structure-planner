@@ -16,14 +16,34 @@ export type NotificationOpts = { tag?: string };
 const supported = () =>
   typeof window !== 'undefined' && 'Notification' in window;
 
-function show(title: string, body: string, opts?: NotificationOpts) {
+async function show(title: string, body: string, opts?: NotificationOpts) {
   if (!supported() || Notification.permission !== 'granted') return;
+
+  const options: NotificationOptions = {
+    body,
+    icon: '/icons/icon-192.png',
+    tag: opts?.tag,
+    data: { url: '/' },
+  };
+
+  // Service worker first: Chrome on Android (and iOS Home-Screen apps)
+  // throws "Illegal constructor" for `new Notification(...)` and only
+  // delivers through ServiceWorkerRegistration.showNotification(). The
+  // fallback keeps desktop browsers and dev (no SW) working.
+  if ('serviceWorker' in navigator) {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration) {
+        await registration.showNotification(title, options);
+        return;
+      }
+    } catch {
+      // Fall through to the page-level constructor.
+    }
+  }
+
   try {
-    const n = new Notification(title, {
-      body,
-      icon: '/icons/icon-192.png',
-      tag: opts?.tag,
-    });
+    const n = new Notification(title, options);
     // Actionable: tapping the notification opens/raises the app so the
     // user can act (stop & rate the timer, see the task). Best-effort —
     // mobile browsers only honor this for installed PWAs.
@@ -66,12 +86,13 @@ export const webNotifications: WebNotificationsAdapter = {
  *                     the LAN as http://192.168.x.x) are not secure
  *                     contexts; Chrome/Safari remove notification APIs.
  *   • 'denied'      — the user (or a previous prompt) blocked the site.
+ *   • 'denied-installed' — permission was blocked in the installed web app.
  *   • 'unsupported' — any other browser without the API (Firefox Focus,
  *                     in-app webviews, etc.).
  */
 export type NotificationSupport =
   | { ok: true }
-  | { ok: false; reason: 'ios' | 'insecure' | 'denied' | 'unsupported' };
+  | { ok: false; reason: 'ios' | 'insecure' | 'denied' | 'denied-installed' | 'unsupported' };
 
 export function notificationSupport(): NotificationSupport {
   if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -84,6 +105,10 @@ export function notificationSupport(): NotificationSupport {
   if (typeof window.isSecureContext !== 'undefined' && !window.isSecureContext) {
     return { ok: false, reason: 'insecure' };
   }
-  if (Notification.permission === 'denied') return { ok: false, reason: 'denied' };
+  if (Notification.permission === 'denied') {
+    const installed = window.matchMedia('(display-mode: standalone)').matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true;
+    return { ok: false, reason: installed ? 'denied-installed' : 'denied' };
+  }
   return { ok: true };
 }

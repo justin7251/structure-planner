@@ -14,7 +14,7 @@
  *      take over immediately; the app reloads once on controllerchange
  *      (see app-shell registration) so old HTML never runs new chunks.
  */
-const CACHE = 'structure-planner-v27';
+const CACHE = 'structure-planner-v34';
 const SHELL = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -35,6 +35,21 @@ self.addEventListener('activate', (event) => {
 // Allow the page to trigger the takeover explicitly (update toast flow).
 self.addEventListener('message', (event) => {
   if (event.data === 'SKIP_WAITING') self.skipWaiting();
+});
+
+// Tap on a notification: focus the open app, or launch it.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((windows) => {
+        const existing = windows.find((client) =>
+          client.url.startsWith(self.location.origin),
+        );
+        return existing ? existing.focus() : self.clients.openWindow('/');
+      }),
+  );
 });
 
 self.addEventListener('fetch', (event) => {
