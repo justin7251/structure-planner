@@ -23,9 +23,6 @@ import {
 /** Daily cap, checked before any provider call (plan §6.3). */
 export const DAILY_REVIEW_CAP = 20;
 
-/** Reviews kept per device — oldest are garbage-collected (plan §6.2). */
-const MAX_STORED_REVIEWS = 200;
-
 const KEY_STORAGE = 'structure-planner:ai:key';
 const USAGE_STORAGE = 'structure-planner:ai:usage';
 
@@ -86,6 +83,12 @@ function bumpUsage(): void {
 /** Reviews used today — for the Settings usage line (non-reactive read). */
 export function getUsageToday(): number {
   return readUsage().count;
+}
+
+/** Count one successful AI request (review or plan) against today's cap.
+ *  Called after the provider returns, so a failed call never costs a slot. */
+export function recordAiUsage(): void {
+  bumpUsage();
 }
 
 function todayKeyLocal(): string {
@@ -191,7 +194,7 @@ function buildLinkedTaskContext(
   let latest: Log | null = null;
   for (const log of Object.values(state.logs)) {
     if (log.taskId !== taskId) continue;
-    if (dateKey && log.dateKey !== dateKey) continue;
+    if (log.dateKey !== (dateKey ?? todayKeyLocal())) continue;
     const stamp = log.completedAt ?? log.startedAt ?? '';
     const prevStamp = latest ? latest.completedAt ?? latest.startedAt ?? '' : '';
     if (!latest || stamp > prevStamp) latest = log;

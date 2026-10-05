@@ -27,6 +27,11 @@
 export const PROMPT_VERSION = 4;
 export const TRANSPORT_VERSION = 2; // 2 = streaming with stall-based timeout
 
+/** Planning prompt version — independent of the review prompt's clock. */
+export const PLAN_PROMPT_VERSION = 1;
+/** Hard cap on a generated plan. A month of daily sessions stays well under it. */
+export const MAX_PLAN_TASKS = 40;
+
 /**
  * Endpoint, model, and timeout are BUILD-TIME env vars (NEXT_PUBLIC_* is the
  * only kind Next.js inlines into browser code — plain runtime env would be
@@ -36,10 +41,35 @@ export const TRANSPORT_VERSION = 2; // 2 = streaming with stall-based timeout
  * OpenAI public API with gpt-4o-mini; set them in .env.local and rebuild
  * (documented in .env.local.example).
  */
-export const MODEL = process.env.NEXT_PUBLIC_AI_MODEL ?? 'gpt-4o-mini';
+const OPENAI_API_URL = 'https://api.openai.com/v1/chat/completions';
+const ORCAROUTER_API_URL = 'https://api.orcarouter.ai/v1/chat/completions';
+const configuredModel = process.env.NEXT_PUBLIC_AI_MODEL?.trim();
+const usesOrcaRouterAlias = configuredModel?.toLowerCase() === 'orcarouter';
 
-const API_URL =
-  process.env.NEXT_PUBLIC_AI_API_URL ?? 'https://api.openai.com/v1/chat/completions';
+export const MODEL = usesOrcaRouterAlias ? 'orcarouter/auto' : configuredModel || 'gpt-4o-mini';
+
+const API_URL = process.env.NEXT_PUBLIC_AI_API_URL?.trim() ||
+  (MODEL.startsWith('orcarouter/') ? ORCAROUTER_API_URL : OPENAI_API_URL);
+
+function getAiProvider() {
+  let hostname: string;
+  try {
+    hostname = new URL(API_URL).hostname;
+  } catch {
+    return { name: null, keyUrl: null };
+  }
+
+  switch (hostname) {
+    case 'api.orcarouter.ai':
+      return { name: 'OrcaRouter', keyUrl: 'https://www.orcarouter.ai/solutions/api-keys' };
+    case 'api.openai.com':
+      return { name: 'OpenAI', keyUrl: 'https://platform.openai.com/api-keys' };
+    default:
+      return { name: hostname, keyUrl: null };
+  }
+}
+
+export const AI_PROVIDER = getAiProvider();
 // Stall budget (30s default): the longest silence we tolerate from the
 // endpoint — to first byte, or between stream chunks — before giving up.
 // This used to be a blanket cap on the WHOLE request, which aborted healthy
@@ -62,6 +92,14 @@ const MAX_CARD_CHARS = 240;
 // other axis: a quote that runs past fifteen words is a passage, not a spot.
 const MAX_FIX_CHARS = 200;
 const MAX_FIND_WORDS = 15;
+// Plan-generation caps — a goal is a paragraph, not a document; tasks are
+// already represented as structured Task rows, so every field stays tight.
+const MAX_GOAL_CHARS = 800;
+const MAX_PLAN_TITLE_CHARS = 80;
+const MAX_PLAN_SUMMARY_CHARS = 280;
+const MAX_PLAN_TASK_TITLE_CHARS = 120;
+const MAX_PLAN_TASK_DETAIL_CHARS = 280;
+const MAX_PLAN_TASK_CATEGORY_CHARS = 60;
 
 export type ReviewCardType = 'observation' | 'question' | 'suggestion';
 
@@ -116,6 +154,41 @@ export interface AiReview {
   /** Card index → ISO stamp of a user-applied fix (saved notes only;
    *  draft applies live in the sheet's state, nothing to persist). */
   appliedFixes?: Record<number, string>;
+}
+
+// ── Goal-to-plan generation ────────────────────────────────────────────
+
+/** Request contract for turning a free-text goal into scheduled tasks. */
+export interface PlanPayload {
+  /** The user's goal, in their own words ("569 pages in 4 weeks"). */
+  goal: string;
+  /** Local day the plan starts from — no task may be dated before it. */
+  todayDateKey: string;
+  /** Human weekday, so the model can reason about rest days. */
+  todayWeekday: string;
+  maxTasks: number;
+  locale: string;
+}
+
+/** One proposed session — already in the app's Task vocabulary. */
+export interface PlanTaskDraft {
+  title: string;
+  detail: string;
+  /** "YYYY-MM-DD" local day. */
+  scheduledDateKey: string;
+  expectedDurationMinutes: number;
+  /** "HH:mm" 24h, or null when the session is anytime. */
+  scheduledStart: string | null;
+  category: string | null;
+}
+
+/** A validated, displayable plan. Never persisted by the provider layer. */
+export interface GeneratedPlan {
+  planTitle: string;
+  summary: string;
+  tasks: PlanTaskDraft[];
+  model: string;
+  promptVersion: number;
 }
 
 export type ReviewErrorCode = 'config' | 'network' | 'auth' | 'provider' | 'validation';
@@ -192,6 +265,33 @@ const SYSTEM_PROMPT = [
   'OUTPUT: Return JSON only. Schema: {"cards":[{"type":"observation|question|suggestion","text":"...","find":"...","replaceWith":"..."}]}.',
   'Rules for output: Maximum 5 cards total. Maximum 3 suggestions. Maximum 2 questions. Maximum 3 observations. Each card must be concise and under 240 characters. Total response must be under 150 words. find must be copied character-for-character from the note and contain no more than 15 consecutive words. replaceWith is required only for suggestions and must be under 200 characters. Do not use markdown. Do not include a preamble or explanation outside the JSON. Return valid JSON only.',
   'QUALITY PRINCIPLE: Be useful but conservative. Review the whole note and report the most important genuine issues. Do not manufacture corrections just to produce more cards.',
+].join('\n');
+
+/**
+ * Planning prompt v1. The user's goal arrives as a short paragraph; the
+ * output must be a schedule, not advice: concrete sessions with a specific
+ * scope, a real date, and a realistic duration. The validation layer below
+ * is what makes it safe to show and to batch-create — an unusable task is
+ * dropped, and a plan with nothing usable fails to the one stricter retry.
+ */
+const PLAN_SYSTEM_PROMPT = [
+  'You are a planning assistant inside a personal task app.',
+  'The user describes a goal in natural language. Turn it into a realistic, concrete schedule of tasks that the app can add to their calendar.',
+  'The request arrives as one JSON object with: goal, todayDateKey ("YYYY-MM-DD"), todayWeekday, maxTasks, locale.',
+  'PLANNING RULES:',
+  '1. Infer the deadline and the total workload from the goal. Do the arithmetic carefully (pages, chapters, lessons, hours, sessions). If the goal says "finish in 4 weeks", the last task must be on or before that deadline.',
+  '2. Start from todayDateKey. Never schedule a task before it. Dates must be real calendar dates in YYYY-MM-DD form.',
+  '3. Break the goal into focused sessions. Each task is ONE sitting. Split large amounts of work across sessions.',
+  '4. detail must state exactly what that session covers — concrete ranges or units, e.g. "Read pages 1–20", "Solve exercises 1–12", "Draft the introduction". Never use vague details like "Read" or "Work on project".',
+  '5. Spread sessions realistically: include rest days and avoid stacking more than one long session on the same day unless the deadline truly requires it. Respect any stated limits (hours per day, weekdays only, etc.).',
+  '6. Keep titles short (2–6 words) and category a short list name such as "Reading", "Study", or "Fitness". Reuse the same category for related sessions.',
+  '7. durationMinutes must be an integer between 5 and 240 — a realistic length for that session, not an arbitrary slot.',
+  '8. startTime is "HH:mm" in 24-hour form when the goal implies a time of day, otherwise null (anytime).',
+  '9. Produce at most maxTasks tasks. If the goal is small, produce fewer; never pad the plan.',
+  '10. If key numbers are missing, make reasonable assumptions and state them briefly in summary. Never ask questions and never refuse.',
+  'SUMMARY: one or two plain sentences describing the approach and any assumption you made. Under 280 characters.',
+  'OUTPUT: Return JSON only. Schema: {"planTitle":"...","summary":"...","tasks":[{"title":"...","detail":"...","date":"YYYY-MM-DD","durationMinutes":45,"startTime":"09:00","category":"Reading"}]}.',
+  'All fields are required on every task. startTime may be null. Do not use markdown. Do not include any text outside the JSON.',
 ].join('\n');
 
 const RETRY_REMINDER =
@@ -305,6 +405,148 @@ export async function callReviewModel(
 }
 
 /**
+ * One planning attempt, with the same two bounded retries as a review:
+ * one stricter validation retry and one silent timeout retry. The transport
+ * is shared, so a relay/model swap touches nothing here.
+ */
+export async function callPlanModel(
+  payload: PlanPayload,
+  apiKey: string,
+): Promise<GeneratedPlan> {
+  if (!apiKey) throw new ReviewError('config', 'No API key configured.');
+
+  const userContent = JSON.stringify({
+    goal: payload.goal.slice(0, MAX_GOAL_CHARS),
+    todayDateKey: payload.todayDateKey,
+    todayWeekday: payload.todayWeekday,
+    maxTasks: payload.maxTasks,
+    locale: payload.locale,
+  });
+
+  const messages: Array<{ role: 'system' | 'user'; content: string }> = [
+    { role: 'system', content: PLAN_SYSTEM_PROMPT },
+    { role: 'user', content: userContent },
+  ];
+
+  let lastError: ReviewError | null = null;
+  let validationRetried = false;
+  let timeoutRetried = false;
+
+  for (;;) {
+    if (lastError?.code === 'validation' && !validationRetried) {
+      messages.push({
+        role: 'system',
+        content:
+          'REMINDER: your previous output was rejected. Return valid JSON only with a non-empty tasks array. ' +
+          'Every task needs title, detail, date (YYYY-MM-DD, not before todayDateKey), durationMinutes (5–240), startTime ("HH:mm" or null), and category.',
+      });
+      validationRetried = true;
+    }
+    let raw: unknown;
+    try {
+      raw = await postChatCompletion(messages, apiKey);
+    } catch (err) {
+      if (err instanceof ReviewError && err.timedOut && !timeoutRetried) {
+        timeoutRetried = true;
+        continue;
+      }
+      if (err instanceof ReviewError) throw err;
+      throw new ReviewError('network', 'The planning request failed.');
+    }
+    try {
+      const result = validatePlanResponse(raw, payload);
+      return { ...result, model: MODEL, promptVersion: PLAN_PROMPT_VERSION };
+    } catch (err) {
+      lastError =
+        err instanceof ReviewError ? err : new ReviewError('validation', 'Invalid response.');
+      if (validationRetried) throw lastError;
+    }
+  }
+}
+
+/**
+ * The enforcing layer for plans. A malformed task is dropped; a plan with
+ * no usable tasks (or no tasks at all) fails validation so callPlanModel
+ * gets its one stricter retry. Dates are additionally checked against
+ * `todayDateKey` — the past is never a valid schedule.
+ */
+function validatePlanResponse(
+  raw: unknown,
+  payload: PlanPayload,
+): { planTitle: string; summary: string; tasks: PlanTaskDraft[] } {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new ReviewError('validation', 'Response was not an object.');
+  }
+  const data = raw as { planTitle?: unknown; summary?: unknown; tasks?: unknown };
+  if (!Array.isArray(data.tasks)) {
+    throw new ReviewError('validation', 'Response has no tasks array.');
+  }
+
+  const tasks: PlanTaskDraft[] = [];
+  for (const item of data.tasks) {
+    if (tasks.length >= payload.maxTasks) break;
+    if (typeof item !== 'object' || item === null) continue;
+    const { title, detail, date, durationMinutes, startTime, category } = item as {
+      title?: unknown;
+      detail?: unknown;
+      date?: unknown;
+      durationMinutes?: unknown;
+      startTime?: unknown;
+      category?: unknown;
+    };
+    if (typeof title !== 'string') continue;
+    const cleanTitle = title.trim();
+    if (!cleanTitle || cleanTitle.length > MAX_PLAN_TASK_TITLE_CHARS) continue;
+    if (typeof detail !== 'string') continue;
+    const cleanDetail = detail.trim();
+    if (!cleanDetail || cleanDetail.length > MAX_PLAN_TASK_DETAIL_CHARS) continue;
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    // Past dates are not a schedule — a model that drifted backwards loses
+    // the task rather than surprising the user with a retroactive block.
+    if (date < payload.todayDateKey) continue;
+    const minutes =
+      typeof durationMinutes === 'number' ? Math.round(durationMinutes) : Number.NaN;
+    if (!Number.isFinite(minutes) || minutes < 5 || minutes > 24 * 60) continue;
+    const start =
+      typeof startTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(startTime.trim())
+        ? startTime.trim()
+        : null;
+    const cleanCategory =
+      typeof category === 'string' && category.trim()
+        ? category.trim().slice(0, MAX_PLAN_TASK_CATEGORY_CHARS)
+        : null;
+
+    tasks.push({
+      title: cleanTitle,
+      detail: cleanDetail,
+      scheduledDateKey: date,
+      expectedDurationMinutes: minutes,
+      scheduledStart: start,
+      category: cleanCategory,
+    });
+  }
+
+  if (tasks.length === 0) {
+    throw new ReviewError('validation', 'The plan had no usable tasks.');
+  }
+
+  tasks.sort((a, b) =>
+    `${a.scheduledDateKey}:${a.scheduledStart ?? '99:99'}`.localeCompare(
+      `${b.scheduledDateKey}:${b.scheduledStart ?? '99:99'}`,
+    ),
+  );
+
+  const planTitle =
+    typeof data.planTitle === 'string' && data.planTitle.trim()
+      ? data.planTitle.trim().slice(0, MAX_PLAN_TITLE_CHARS)
+      : 'Your plan';
+  const summary =
+    typeof data.summary === 'string' ? data.summary.trim().slice(0, MAX_PLAN_SUMMARY_CHARS) : '';
+
+  return { planTitle, summary, tasks };
+}
+
+/**
  * One transport attempt (transport v2, plan §6.1). Streams the completion
  * (`stream: true`) so the timeout can measure the right thing: the timer
  * resets on every chunk the provider sends, so a healthy generation may run
@@ -368,8 +610,23 @@ async function postChatCompletion(
       throw new ReviewError('network', 'Network error — check your connection and try again.');
     }
 
-    if (res.status === 401 || res.status === 403) {
-      throw new ReviewError('auth', 'The API key was rejected. Check it in Settings.');
+    if (res.status === 401) {
+      throw new ReviewError(
+        'auth',
+        `Check your ${AI_PROVIDER.name ? AI_PROVIDER.name + ' ' : ''}API key in Settings → AI assistance (401).`,
+      );
+    }
+    if (res.status === 403) {
+      const guidance = AI_PROVIDER.name === 'OrcaRouter' && MODEL === 'orcarouter/free'
+        ? 'Check your OrcaRouter workspace’s free-model eligibility and API key permissions.'
+        : 'Check that your API key has access to the configured model.';
+      throw new ReviewError('auth', `The provider denied access (403). ${guidance}`);
+    }
+    if (res.status === 429) {
+      throw new ReviewError(
+        'provider',
+        `${AI_PROVIDER.name ?? 'The AI provider'} is limiting requests (429). Try again later.`,
+      );
     }
     if (!res.ok) {
       throw new ReviewError('provider', `The provider returned an error (${res.status}).`);

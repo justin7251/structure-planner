@@ -81,16 +81,6 @@ export interface ReviewDraftTarget {
   seq: number;
 }
 
-/** A saved-note review target — everything the store path needs. */
-interface SavedNoteTarget {
-  id: string;
-  text: string;
-  dateKey: string;
-  taskId: string | null;
-  taskDateKey: string | null;
-  taskTitle: string | null;
-}
-
 export function AiReviewSheet({
   open,
   onOpenChange,
@@ -122,7 +112,7 @@ export function AiReviewSheet({
 }) {
   return (
     <FullScreenModal open={open} onOpenChange={onOpenChange}>
-      <ModalContent data-testid="ai-review-sheet">
+      <ModalContent variant="overlay" className="h-[min(44rem,calc(100dvh-2rem))]" data-testid="ai-review-sheet">
         {open && note && (
           <ReviewFlow key={note.id} saved={note} onClose={() => onOpenChange(false)} />
         )}
@@ -209,12 +199,22 @@ function ReviewFlow({
   // spots FROM this text, so the connection is shown, not implied: stack
   // mode follows the focused card automatically; report mode highlights
   // when the user taps a fix's diff box.
-  const [highlightFind, setHighlightFind] = useState<string | null>(null);
+  const [reportHighlight, setReportHighlight] = useState<string | null>(null);
 
   // The LIVE target text: an applied fix lands in the composer draft (the
   // parent updates draftTarget.text) or in the stored note (store write) —
   // either way this re-renders showing the edited wording.
   const targetText = saved?.text ?? draftTarget?.text ?? '';
+
+  // Stack mode follows the focused card; report mode highlights on tap.
+  // Derived from live state, so an applied fix clears its own highlight.
+  const focusedFind = cards[index]?.find ?? null;
+  const highlightFind =
+    listMode
+      ? reportHighlight
+      : phase === 'ready' && focusedFind && targetText.includes(focusedFind)
+        ? focusedFind
+        : null;
 
   const applied = isDraft ? draftApplied : (review?.appliedFixes ?? {});
   const fixesAppliedCount = Object.keys(applied).length;
@@ -235,8 +235,6 @@ function ReviewFlow({
 
   const load = useCallback(async () => {
     const { saved, draftTarget } = targetRef.current;
-    setPhase('loading');
-    setErrorMsg('');
     try {
       const outcome = await requestReview(
         saved
@@ -269,7 +267,11 @@ function ReviewFlow({
   }, []);
 
   useEffect(() => {
-    void load();
+    // Defer one tick: the request itself is async, but the lint rule treats a
+    // state-setting call in the effect body as synchronous. This also lets the
+    // sheet paint first, so the loading state is visible immediately.
+    const timer = setTimeout(() => void load(), 0);
+    return () => clearTimeout(timer);
   }, [load]);
 
   const go = (dir: 1 | -1) => {
@@ -365,18 +367,10 @@ function ReviewFlow({
     }
   });
 
-  // Stack mode: the highlight follows the focused card. Recomputed from the
-  // LIVE text, so an applied fix clears its own highlight (its spot is gone).
-  useEffect(() => {
-    if (listMode || phase !== 'ready') return;
-    const find = cards[index]?.find;
-    setHighlightFind(find && targetText.includes(find) ? find : null);
-  }, [listMode, phase, index, cards, targetText]);
-
   // Report mode: highlight on explicit tap of a fix's diff box.
   const locate = (find: string | null) => {
     if (!find) return;
-    setHighlightFind(find);
+    setReportHighlight(find);
   };
 
   // Swipe navigation — locked while the answer field is open (plan §4.2).
@@ -498,7 +492,11 @@ function ReviewFlow({
               message={errorMsg}
               canRetry={canRetry}
               targetWord={noteWord}
-              onRetry={() => void load()}
+              onRetry={() => {
+                setPhase('loading');
+                setErrorMsg('');
+                void load();
+              }}
               onSettings={() => {
                 onClose();
                 setActiveTab('settings');
@@ -522,7 +520,6 @@ function ReviewFlow({
                     answerText={answerText}
                     onAnswerOpen={() => openAnswer(i)}
                     onAnswerChange={onAnswerChange}
-                    onAnswerDone={closeAnswer}
                     applied={!!applied[i]}
                     findable={!!card.find && !!card.replaceWith && targetText.includes(card.find)}
                     onApply={() => applyFix(i)}
@@ -555,7 +552,6 @@ function ReviewFlow({
                     answerText={answerText}
                     onAnswerOpen={() => openAnswer(index)}
                     onAnswerChange={onAnswerChange}
-                    onAnswerDone={closeAnswer}
                     applied={!!applied[index]}
                     findable={
                       !!cards[index].find &&
@@ -686,7 +682,6 @@ function ReviewCardView({
   answerText,
   onAnswerOpen,
   onAnswerChange,
-  onAnswerDone,
   applied,
   findable,
   onApply,
@@ -702,7 +697,6 @@ function ReviewCardView({
   answerText: string;
   onAnswerOpen: () => void;
   onAnswerChange: (text: string) => void;
-  onAnswerDone: () => void;
   /** A user-approved fix already landed for this card. */
   applied: boolean;
   /** The quoted spot is still present in the live text — Apply is possible. */
