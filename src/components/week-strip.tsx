@@ -5,7 +5,8 @@ import { addDays, format, isToday, startOfWeek } from 'date-fns';
 import { useAppStore } from '@/store/use-app-store';
 import { taskColorMeta } from '@/lib/task-style';
 import { cn } from '@/lib/utils';
-import type { Log, Task } from '@/types';
+import { parseDayKey } from '@/lib/format';
+import { logsInScope, tasksForDay, weekScope } from '@/lib/date-scope';
 
 /**
  * Structured-style week strip: Mon–Sun with the selected day circled and
@@ -17,12 +18,13 @@ export function WeekStrip({ selectedKey, onSelect }: { selectedKey: string; onSe
   const logsRecord = useAppStore((s) => s.logs);
 
   // Anchor the strip to the week containing *today* — tasks are a daily plan.
-  const weekStart = startOfWeek(new Date(), { weekStartsOn: 1 });
+  const weekStart = startOfWeek(parseDayKey(selectedKey), { weekStartsOn: 1 });
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
 
   const dotsByDay = useMemo(() => {
-    const tasks = tasksRecord as Record<string, Task>;
-    const logs = Object.values(logsRecord) as Log[];
+    const tasks = tasksRecord;
+    const scope = weekScope(selectedKey);
+    const logs = logsInScope(logsRecord, scope);
     const colorOf = (taskId: string): string | null => {
       const t = tasks[taskId];
       return t && !t.archived ? taskColorMeta(t.color).hex : null;
@@ -38,14 +40,13 @@ export function WeekStrip({ selectedKey, onSelect }: { selectedKey: string; onSe
     // Today shows planned-but-untracked tasks too (they are the live plan).
     const todayKey = format(new Date(), 'yyyy-MM-dd');
     const todayList = map.get(todayKey) ?? [];
-    for (const t of Object.values(tasks)) {
-      if (t.archived) continue;
+    for (const t of tasksForDay(tasksRecord, logsRecord, todayKey)) {
       const hex = taskColorMeta(t.color).hex;
       if (!todayList.includes(hex)) todayList.push(hex);
     }
     map.set(todayKey, todayList);
     return map;
-  }, [tasksRecord, logsRecord]);
+  }, [tasksRecord, logsRecord, selectedKey]);
 
   return (
     <div className="grid grid-cols-7 gap-0.5" role="row" aria-label="This week">

@@ -1,67 +1,50 @@
-'use client';
+﻿'use client';
 
 import { useEffect } from 'react';
-import { formatDuration, parseTimeOfDay, todayKey } from '@/lib/format';
 import { notifications } from '@/lib/notifications';
+import { plannedReminders } from '@/lib/notifications/planned-reminders';
 import { useAppStore } from '@/store/use-app-store';
 
-/** How long before the scheduled start the heads-up fires. */
-const REMIND_BEFORE_MIN = 10;
+const STORAGE_KEY = 'structure-planner-task-reminders-v2';
+let memory = { day: '', sent: [] as string[] };
 
-/**
- * "Starting soon" reminders: a 10-minute heads-up before every scheduled
- * task still ahead today (never for tasks already completed today).
- *
- * Scheduling is local (setTimeout) so a plan change cancels the stale
- * timers — the notification itself still goes through the platform
- * adapter (permission-checked there). Web reminders only fire while the
- * tab is alive; native shells replace this hook's body with the OS
- * scheduler.
- *
- * Copy rules (same as the timer alerts): the title says WHAT and WHEN,
- * the body says WHY it matters and what to do — short, one action.
- */
+/** Check fresh state after edits, app wake and every 30 seconds. */
 export function useTaskReminders() {
-  const tasksRecord = useAppStore((s) => s.tasks);
-  const logsRecord = useAppStore((s) => s.logs);
   const enabled = useAppStore((s) => s.profile.settings.notificationsEnabled);
-
   useEffect(() => {
     if (!enabled) return;
-
-    const now = new Date();
-    const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-    const key = todayKey();
-    const doneToday = new Set(
-      Object.values(logsRecord)
-        .filter((l) => l.dateKey === key && l.status === 'completed')
-        .map((l) => l.taskId),
-    );
-
-    const timers: Array<ReturnType<typeof setTimeout>> = [];
-    for (const t of Object.values(tasksRecord)) {
-      if (t.archived || !t.scheduledStart) continue;
-      if (t.scheduledDateKey && t.scheduledDateKey !== key) continue;
-      if (doneToday.has(t.id)) continue;
-      const startSec = parseTimeOfDay(t.scheduledStart);
-      if (startSec == null) continue;
-      const fireSec = startSec - REMIND_BEFORE_MIN * 60;
-      if (fireSec <= nowSec) continue; // reminder window already passed
-
-      const delayMs = (fireSec - nowSec) * 1000;
-      timers.push(
-        setTimeout(() => {
-          notifications.notify(
-            `In ${REMIND_BEFORE_MIN} min: ${t.title}`,
-            `Starts at ${t.scheduledStart} · planned ${formatDuration(t.expectedDurationMinutes * 60)}${t.detail ? ` — ${t.detail}` : ''}`,
-            { tag: `reminder-${t.id}-${key}` },
-          );
-        }, Math.min(delayMs, 2_100_000_000)),
-      );
-    }
-
-    return () => {
-      for (const timer of timers) clearTimeout(timer);
+    const check = () => {
+      const state = useAppStore.getState();
+      if (!state.profile.settings.notificationsEnabled) return;
+      const now = new Date();
+      const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      try {
+        const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+        if (stored?.day === day && Array.isArray(stored.sent)) memory = stored;
+      } catch { /* Keep in-memory deduplication when storage is unavailable. */ }
+      if (memory.day !== day) memory = { day, sent: [] };
+      const due = plannedReminders(state.tasks, state.logs, now, state.activeTimer?.taskId,
+        state.profile.settings.notificationPreferences);
+      const pending = due.filter((reminder) => !memory.sent.includes(reminder.id));
+      if (!pending.length) return;
+      const first = pending[0];
+      // Coalesce simultaneous prompts rather than replaying a stack on wake.
+      notifications.notify(first.title, pending.length === 1 ? first.body :
+        `${first.body} Open your plan to review the other reminders.`, { tag: `planned-work-${day}` });
+      memory.sent.push(...pending.map((reminder) => reminder.id));
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(memory)); } catch { /* Optional storage. */ }
     };
-  }, [tasksRecord, logsRecord, enabled]);
+    check();
+    const interval = setInterval(check, 30_000);
+    const unsubscribe = useAppStore.subscribe(check);
+    const onVisible = () => { if (document.visibilityState === 'visible') check(); };
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      unsubscribe();
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [enabled]);
 }

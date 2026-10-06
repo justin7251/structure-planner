@@ -6,6 +6,7 @@ import { useAppStore } from '@/store/use-app-store';
 import { useTicker } from '@/hooks/use-ticker';
 import { formatDuration } from '@/lib/format';
 import { latestLogForDay } from '@/lib/logs';
+import { isPausedLog, logElapsedSeconds } from '@/lib/timer/engine';
 import { iconMeta, taskColorMeta, taskTextClass } from '@/lib/task-style';
 import { cn } from '@/lib/utils';
 import type { Task } from '@/types';
@@ -25,11 +26,13 @@ export function TaskTimelineRowStyle({
 }) {
   const openTaskActions = useAppStore((s) => s.openTaskActions);
   const activeTimer = useAppStore((s) => s.activeTimer);
+  const activeLog = useAppStore((s) => (s.activeTimer ? s.logs[s.activeTimer.logId] : undefined));
   const latestLog = useAppStore((s) => latestLogForDay(s.logs, task.id));
   const isRunning = activeTimer?.taskId === task.id;
+  const paused = activeLog ? isPausedLog(activeLog) : false;
 
-  // Cosmetic tick keeps the live elapsed honest (§4.1).
-  useTicker(isRunning);
+  // Cosmetic tick keeps the live elapsed honest (§4.1); paused time is frozen.
+  useTicker(isRunning && !paused);
 
   const meta = taskColorMeta(task.color);
   const { Icon } = iconMeta(task.icon);
@@ -38,12 +41,17 @@ export function TaskTimelineRowStyle({
   const notDone = latestLog?.status === 'abandoned' && latestLog.startedAt == null;
 
   let subtitle: string | null = formatDuration(task.expectedDurationMinutes * 60) + ' planned';
-  if (isRunning && activeTimer) {
-    const remaining = task.expectedDurationMinutes * 60 - (Date.now() - activeTimer.startedAt) / 1000;
-    subtitle =
-      remaining >= 0
-        ? `${formatDuration(remaining)} remaining`
-        : `${formatDuration(-remaining)} over plan`;
+  if (isRunning) {
+    const elapsed = activeLog ? logElapsedSeconds(activeLog) : 0;
+    if (paused) {
+      subtitle = `Paused · ${formatDuration(elapsed)} tracked`;
+    } else {
+      const remaining = task.expectedDurationMinutes * 60 - elapsed;
+      subtitle =
+        remaining >= 0
+          ? `${formatDuration(remaining)} remaining`
+          : `${formatDuration(-remaining)} over plan`;
+    }
   } else if (completedToday && latestLog?.actualDurationSeconds != null) {
     subtitle = `${formatDuration(latestLog.actualDurationSeconds)} actual`;
   } else if (completedToday) {

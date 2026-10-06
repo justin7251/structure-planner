@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { format, isToday } from 'date-fns';
-import { ArchiveRestore, ArrowLeft, Bell, Database, Download, ExternalLink, KeyRound, LogOut, Moon, RefreshCw, Sparkles, Sun, Trash2, UserRound } from 'lucide-react';
+import { ArchiveRestore, ArrowLeft, Bell, Database, Download, ExternalLink, KeyRound, LogOut, Moon, RefreshCw, Sparkles, Sun, Target, Trash2, UserRound } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { toast } from 'sonner';
 import { selectArchivedTasks, useAppStore } from '@/store/use-app-store';
@@ -10,9 +10,11 @@ import { useAuthStore } from '@/store/use-auth-store';
 import { signOutGoogleUser } from '@/lib/firebase/auth';
 import { notificationSupport } from '@/lib/notifications/web';
 import { notifications } from '@/lib/notifications';
+import { REMINDER_OPTIONS } from '@/lib/notifications/planned-reminders';
 import { useMounted } from '@/hooks/use-ticker';
 import { useSyncNow } from '@/hooks/use-sync';
 import { ExitToLandingButton } from '@/components/exit-to-landing';
+import { APP_ACCENT_COLORS, useAccentColor } from '@/components/theme-provider';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -30,6 +32,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { formatDuration, dateKeyOf } from '@/lib/format';
+import { AI_PROVIDER } from '@/lib/ai/provider';
 import {
   DAILY_REVIEW_CAP,
   clearApiKey,
@@ -54,6 +57,7 @@ export function SettingsView() {
       <ProfileCard />
       <SyncCard />
       <ThresholdCard />
+      <DailyGoalCard />
       <NotificationsCard />
       <AiCard />
       <AppearanceCard />
@@ -103,11 +107,11 @@ function ProfileCard() {
 
   return (
     <Section icon={UserRound} title="Profile">
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <div className="flex size-11 shrink-0 items-center justify-center rounded-full bg-primary/12 font-bold text-primary">
           {(displayName || '?').slice(0, 1).toUpperCase()}
         </div>
-        <div className="flex-1">
+        <div className="min-w-0 flex-1 basis-40">
           <Input
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -159,7 +163,7 @@ function ProfileCard() {
             onClick={() => {
               useAppStore.getState().exitToLanding();
               toast('Back to the start page', {
-                description: 'Your data stays on this device — tap "Try the live demo" there to return.',
+                description: 'Your data stays on this device — tap "Open planner" there to return.',
                 duration: 6000,
               });
             }}
@@ -221,51 +225,13 @@ function SyncCard() {
 }
 
 function ThresholdCard() {
-  const badThreshold = useAppStore((s) => s.profile.settings.defaultRatingThresholds.badThreshold);
+  const threshold = useAppStore((s) => s.profile.settings.defaultRatingThresholds.badThreshold);
   const updateThresholds = useAppStore((s) => s.updateThresholds);
-
-  // Live preview: a 45-minute task against the current threshold
-  const previewMinutes = 45;
-  const badAt = previewMinutes * badThreshold;
-
-  return (
-    <Section icon={Gaugeish} title="Rating thresholds" testid="threshold-card">
-      <p className="text-sm text-muted-foreground">
-        Where &quot;over plan&quot; becomes &quot;way over plan&quot;. Tunable per user — some
-        people&apos;s tolerance is 20% over, others&apos; is 100%.
-      </p>
-      <div className="mt-3 flex items-baseline justify-between">
-        <span className="text-sm font-medium">Lazy above</span>
-        <span className="font-mono text-lg font-bold tabular-nums" data-testid="threshold-value">
-          {badThreshold.toFixed(1)}×
-        </span>
-      </div>
-      <Slider
-        className="mt-2"
-        value={[badThreshold]}
-        min={1.1}
-        max={3}
-        step={0.1}
-        onValueChange={([v]) => updateThresholds({ badThreshold: Math.round(v * 10) / 10 })}
-        aria-label="Lazy threshold multiplier"
-        data-testid="threshold-slider"
-      />
-      <div className="mt-1.5 flex justify-between text-[11px] text-muted-foreground">
-        <span>1.1× strict</span>
-        <span>3.0× forgiving</span>
-      </div>
-      <div className="mt-3 rounded-xl bg-muted/60 px-3.5 py-2.5 text-sm">
-        <p>
-          <span className="font-medium">Preview:</span> a {previewMinutes}-minute task is{' '}
-          <span className="font-semibold text-emerald-600 dark:text-emerald-400">excellent</span> up
-          to {previewMinutes}m,{' '}
-          <span className="font-semibold text-amber-600 dark:text-amber-400">bad</span> up to{' '}
-          {formatDuration(badAt * 60)}, and{' '}
-          <span className="font-semibold text-rose-600 dark:text-rose-400">lazy</span> beyond that.
-        </p>
-      </div>
-    </Section>
-  );
+  return <Section icon={Gaugeish} title="Time estimate alerts" testid="threshold-card">
+    <p className="text-sm text-muted-foreground">Choose when a running task is highlighted as significantly over its time estimate.</p>
+    <p className="mt-3 text-sm font-medium">Highlight above <span className="font-mono" data-testid="threshold-value">{threshold.toFixed(1)}× the planned time</span></p>
+    <Slider className="mt-4" value={[threshold]} min={1.1} max={3} step={0.1} onValueChange={([value]) => updateThresholds({ badThreshold: Math.round(value * 10) / 10 })} aria-label="Time estimate alert threshold" data-testid="threshold-slider" />
+  </Section>;
 }
 
 // Small alias to keep Section's icon typing happy without another import chain.
@@ -278,6 +244,41 @@ function Gaugeish(props: React.SVGProps<SVGSVGElement>) {
   );
 }
 
+const DAILY_GOAL_OPTIONS = [30, 60, 90, 120, null] as const;
+
+function DailyGoalCard() {
+  const goal = useAppStore((s) => s.profile.settings.dailyGoalMinutes);
+  const setDailyGoal = useAppStore((s) => s.setDailyGoalMinutes);
+  const hasCustomGoal = goal != null && !DAILY_GOAL_OPTIONS.some((minutes) => minutes === goal);
+
+  return (
+    <Section icon={Target} title="Daily goal" testid="daily-goal-card">
+      <p className="text-sm text-muted-foreground">Set a daily target for tracked time.</p>
+      {hasCustomGoal && (
+        <p className="mt-2 text-sm font-medium">Current goal: {formatDuration(goal * 60)}</p>
+      )}
+      <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Daily goal options">
+        {DAILY_GOAL_OPTIONS.map((minutes) => (
+          <Button
+            key={minutes ?? 'off'}
+            type="button"
+            size="sm"
+            variant={goal === minutes ? 'default' : 'outline'}
+            aria-pressed={goal === minutes}
+            className="h-8 px-2.5 text-xs"
+            onClick={() => {
+              if (goal !== minutes) setDailyGoal(minutes);
+            }}
+            data-testid={minutes == null ? 'daily-goal-off' : `daily-goal-preset-${minutes}`}
+          >
+            {minutes == null ? 'Off' : formatDuration(minutes * 60)}
+          </Button>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
 /** Per-browser unblock instructions — shared by the inline hint + toast. */
 const NOTIFICATION_HINTS = {
   ios:
@@ -285,23 +286,28 @@ const NOTIFICATION_HINTS = {
   insecure:
     'Notifications need a secure connection. Open the app over https:// — or via http://localhost on this computer.',
   denied:
-    'Notifications are blocked for this site. Tap the ⓘ / lock icon in the address bar → Site settings → allow Notifications, then flip this on again.',
+    'Notifications are blocked for this site. Allow notifications in your browser’s permissions for this site, then turn them on here again.',
+  'denied-installed':
+    'Notifications are blocked for this app. On a phone or tablet, allow notifications for this app in your device settings. On a computer, check the app’s permissions or your browser’s site settings. Then turn notifications on here again.',
   unsupported:
     'This browser doesn’t support web notifications. Try Chrome or Safari, or install the app to your Home Screen.',
 } as const;
 
 function NotificationsCard() {
   const enabled = useAppStore((s) => s.profile.settings.notificationsEnabled);
+  const preferences = useAppStore((s) => s.profile.settings.notificationPreferences);
   const setNotificationsEnabled = useAppStore((s) => s.setNotificationsEnabled);
   // Notification APIs differ per browser and are not reactive — read them
   // after mount, and re-read after every enable attempt so a fresh denial
   // immediately surfaces the matching instructions.
   const mounted = useMounted();
   const [attempt, setAttempt] = useState(0);
-  const support = useMemo(
-    () => (mounted ? notificationSupport() : null),
-    [mounted, attempt]
-  );
+  const support = useMemo(() => {
+    // `attempt` is a manual invalidation counter: permission changes have no
+    // event we can subscribe to, so a re-render is the refresh mechanism.
+    void attempt;
+    return mounted ? notificationSupport() : null;
+  }, [mounted, attempt]);
 
   const blockerHint = support && !support.ok ? NOTIFICATION_HINTS[support.reason] : null;
 
@@ -309,9 +315,10 @@ function NotificationsCard() {
     <Section icon={Bell} title="Notifications">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <p className="text-sm font-medium">Over-time alerts &amp; start reminders</p>
+          <p className="text-sm font-medium">Reminders and check-ins</p>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            When a timer passes its planned time — and a 10-minute heads-up before each scheduled task.
+            Choose which reminders help you follow through on your plan.
+            Browser reminders need the app running; missed prompts are checked when you return.
           </p>
         </div>
         <Switch
@@ -330,9 +337,30 @@ function NotificationsCard() {
               });
             }
           }}
-          aria-label="Enable timer notifications"
+          aria-label="Enable notifications"
           data-testid="notifications-switch"
         />
+      </div>
+
+      <div className="mt-4 space-y-3 border-t pt-3">
+        {REMINDER_OPTIONS.map(({ key, label, description }) => (
+          <div key={key} className="flex items-center justify-between gap-3">
+            <div>
+              <p id={`notification-${key}-label`} className="text-sm font-medium">{label}</p>
+              <p id={`notification-${key}-description`} className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+            </div>
+            <Switch
+              checked={preferences?.[key] !== false}
+              disabled={!enabled}
+              aria-labelledby={`notification-${key}-label`}
+              aria-describedby={`notification-${key}-description`}
+              data-testid={`notification-${key}-switch`}
+              onCheckedChange={(value) => {
+                useAppStore.getState().setNotificationPreference(key, value);
+              }}
+            />
+          </div>
+        ))}
       </div>
 
       {/* Platform truth: mobile browsers block this in specific ways — tell
@@ -382,6 +410,8 @@ function AiCard() {
   const hasKey = tick >= 0 && getApiKey().length > 0;
   const keyMask = describeApiKey();
   const used = tick >= 0 ? getUsageToday() : 0;
+  const providerName = AI_PROVIDER.name ?? 'the configured AI provider';
+  const keyLabel = AI_PROVIDER.name ? `${AI_PROVIDER.name} API key` : 'API key';
 
   const saveKey = () => {
     const trimmed = keyDraft.trim();
@@ -400,12 +430,12 @@ function AiCard() {
   };
 
   return (
-    <Section icon={Sparkles} title="AI note review" testid="ai-card">
+    <Section icon={Sparkles} title="AI assistance" testid="ai-card">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <p className="text-sm font-medium">Check notes for unclear wording or grammar</p>
+          <p className="text-sm font-medium">Review notes and turn goals into plans</p>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            An editor that flags unclear spots and suggests fixes — it never changes your note on its own.
+            Review notes, turn goals into scheduled tasks, and break a task into smaller steps.
           </p>
         </div>
         <Switch
@@ -414,7 +444,7 @@ function AiCard() {
             setAiEnabled(on);
             if (on) setEditingKey(!getApiKey());
           }}
-          aria-label="Enable AI note review"
+          aria-label="Enable AI assistance"
           data-testid="ai-switch"
         />
       </div>
@@ -427,9 +457,8 @@ function AiCard() {
             data-testid="ai-disclosure"
           >
             To review a note, its text and the linked task title are sent from your device to
-            OpenAI, using your own API key. Your notes stay in your account and on this device,
-            reviews you keep are stored in your app data, and your key is stored only on this
-            device.
+            {providerName}, using your own API key. Planning sends the goal you enter or the task
+            details you ask for help with. Your key is stored on this device.
           </p>
 
           {/* Key custody — BYOK, device-local (plan §6.1). */}
@@ -466,7 +495,7 @@ function AiCard() {
           ) : (
             <div className="space-y-2 rounded-xl border px-3 py-2.5">
               <Label htmlFor="ai-key" className="text-sm">
-                OpenAI API key
+                {keyLabel}
               </Label>
               <Input
                 id="ai-key"
@@ -475,21 +504,22 @@ function AiCard() {
                 onChange={(e) => setKeyDraft(e.target.value)}
                 placeholder="sk-…"
                 autoComplete="off"
-                aria-label="OpenAI API key"
                 data-testid="ai-key-input"
               />
               <div className="flex items-center justify-between gap-2">
-                <a
-                  href="https://platform.openai.com/api-keys"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
-                  data-testid="ai-key-link"
-                >
-                  Get an API key
-                  <ExternalLink className="size-3" aria-hidden />
-                </a>
-                <span className="flex gap-1.5">
+                {AI_PROVIDER.keyUrl && (
+                  <a
+                    href={AI_PROVIDER.keyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                    data-testid="ai-key-link"
+                  >
+                    Get an API key
+                    <ExternalLink className="size-3" aria-hidden />
+                  </a>
+                )}
+                <span className="ml-auto flex gap-1.5">
                   {hasKey && (
                     <Button
                       variant="ghost"
@@ -511,18 +541,12 @@ function AiCard() {
                   </Button>
                 </span>
               </div>
-              {!hasKey && (
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  The key is stored on this device only and never synced. For extra privacy, open
-                  your OpenAI account → Data controls and turn off training on API data.
-                </p>
-              )}
             </div>
           )}
 
           {/* Usage vs. the daily cap (plan §6.3). */}
           <p className="text-xs tabular-nums text-muted-foreground" data-testid="ai-usage">
-            {used} of {DAILY_REVIEW_CAP} reviews used today · re-reading a saved review is free
+            {used} of {DAILY_REVIEW_CAP} AI requests used today · re-reading a saved review is free
           </p>
         </div>
       )}
@@ -531,7 +555,9 @@ function AiCard() {
 }
 
 function AppearanceCard() {
-  const { theme, setTheme } = useTheme();
+  const { theme, resolvedTheme, setTheme } = useTheme();
+  const accentColor = useAccentColor((state) => state.accentColor);
+  const setAccentColor = useAccentColor((state) => state.setAccentColor);
   const mounted = useMounted();
 
   const options = [
@@ -540,7 +566,7 @@ function AppearanceCard() {
   ] as const;
 
   return (
-    <Section icon={Moon} title="Appearance">
+    <Section icon={Moon} title="Appearance" testid="appearance-card">
       <div className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1">
         {options.map(({ id, label, icon: Icon }) => (
           <button
@@ -553,6 +579,22 @@ function AppearanceCard() {
             )}
           >
             <Icon className="size-4" aria-hidden />
+            {label}
+          </button>
+        ))}
+      </div>
+      <p id="appearance-accent-label" className="mb-2 mt-4 text-sm font-medium">Accent color</p>
+      <div className="flex flex-wrap gap-2" role="group" aria-labelledby="appearance-accent-label">
+        {APP_ACCENT_COLORS.map(({ id, label, light, dark }) => (
+          <button
+            key={id}
+            type="button"
+            data-app-accent={id}
+            aria-pressed={accentColor === id}
+            onClick={() => setAccentColor(id)}
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border px-3 text-sm font-medium hover:bg-muted aria-pressed:border-primary aria-pressed:bg-primary/10"
+          >
+            <span className="size-3 rounded-full" style={{ backgroundColor: resolvedTheme === 'dark' ? dark : light }} aria-hidden />
             {label}
           </button>
         ))}
@@ -596,7 +638,6 @@ function ArchivedCard() {
 }
 
 function DataCard() {
-  const loadDemoData = useAppStore((s) => s.loadDemoData);
   const resetAll = useAppStore((s) => s.resetAll);
 
   // Read the freshest state at click time rather than subscribing —
@@ -642,17 +683,6 @@ function DataCard() {
         </Button>
       </div>
       <div className="mt-2 flex gap-2">
-        <Button
-          variant="outline"
-          className="flex-1 rounded-xl"
-          onClick={() => {
-            loadDemoData();
-            toast.success('Demo data loaded', { description: 'Two weeks of sample history.' });
-          }}
-          data-testid="load-demo"
-        >
-          Load demo data
-        </Button>
         <AlertDialog>
           <AlertDialogTrigger asChild>
             <Button

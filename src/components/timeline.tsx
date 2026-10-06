@@ -1,14 +1,16 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { motion } from 'framer-motion';
 import { Check } from 'lucide-react';
 import { format as fmtDate } from 'date-fns';
 import { toast } from 'sonner';
 import { useAppStore } from '@/store/use-app-store';
 import { useTicker } from '@/hooks/use-ticker';
-import { formatDuration, parseTimeOfDay, todayKey } from '@/lib/format';
+import { formatDuration, parseDayKey, parseTimeOfDay, todayKey } from '@/lib/format';
+import { tasksForDay } from '@/lib/date-scope';
 import { latestLogByTask } from '@/lib/logs';
+import { isPausedLog, logElapsedSeconds, timerSegments } from '@/lib/timer/engine';
 import { ratioFor } from '@/lib/rating/suggestRating';
 import { haptics } from '@/lib/haptics';
 import { colorWithAlpha, iconMeta, taskColorMeta, taskTextClass } from '@/lib/task-style';
@@ -32,6 +34,8 @@ import type { Log, Task } from '@/types';
  */
 
 const PX_PER_HOUR = 76; // vertical scale — 30m ≈ 38px so short blocks stay legible
+const START_HOUR = 4;
+const START_SECONDS = START_HOUR * 3600;
 const GUTTER = 48; // px — left axis with hour labels
 const SNAP_MIN = 5;
 const TAP_SLOP_PX = 6;
@@ -41,10 +45,14 @@ const LONG_PRESS_MS = 280;
  *  read as one merged blob (user feedback: "tasks look too close"). */
 const BLOCK_GAP = 2; // px inset top and bottom
 
-interface Positioned {
+interface TimelineBlock {
   task: Task;
   top: number; // px from day start
-  height: number; // px of planned block
+  height: number;
+  work?: { id: string; dateKey: string; startSec: number; durationSeconds: number };
+}
+
+interface Positioned extends TimelineBlock {
   lane: number;
   /** Highest lane index among tasks overlapping this one (incl. itself). */
   clusterMax: number;
@@ -53,13 +61,53 @@ interface Positioned {
 const fmtSec = (s: number) =>
   `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}`;
 
-export function Timeline() {
+function secondsOfDay(date: Date) {
+  return date.getHours() * 3600 + date.getMinutes() * 60 + date.getSeconds();
+}
+
+function completedWorkBlocks(tasks: Record<string, Task>, logs: Record<string, Log>, dateKey: string): TimelineBlock[] {
+  const dayStart = parseDayKey(dateKey);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setDate(dayEnd.getDate() + 1);
+  const startMs = dayStart.getTime();
+  const endMs = dayEnd.getTime();
+
+  return Object.values(logs).flatMap((log) => {
+    const task = tasks[log.taskId];
+    const { actualDurationSeconds } = log;
+    if (log.status !== 'completed' || actualDurationSeconds == null || !task || task.archived) return [];
+
+    return timerSegments(log).flatMap((segment, index) => {
+      const segmentStart = Date.parse(segment.startedAt);
+      const segmentEnd = segment.endedAt ? Date.parse(segment.endedAt) : segmentStart + actualDurationSeconds * 1000;
+      if (!Number.isFinite(segmentStart) || !Number.isFinite(segmentEnd) ||
+          segmentEnd < segmentStart || segmentEnd < startMs || segmentStart >= endMs ||
+          (segmentEnd === startMs && segmentStart < startMs)) return [];
+      const start = Math.max(segmentStart, startMs);
+      const end = Math.min(segmentEnd, endMs);
+      const durationSeconds = Math.floor((end - start) / 1000);
+      const startSec = secondsOfDay(new Date(start));
+      return [{
+        task,
+        top: ((startSec - START_SECONDS) / 3600) * PX_PER_HOUR,
+        height: Math.max(40, (durationSeconds / 3600) * PX_PER_HOUR),
+        work: { id: `${log.id}-${index}`, dateKey: log.dateKey, startSec, durationSeconds },
+      }];
+    });
+  });
+}
+
+export function Timeline({ dateKey = todayKey(), scrollContainerRef }: {
+  dateKey?: string;
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
+}) {
   const tasksRecord = useAppStore((s) => s.tasks);
   const logsRecord = useAppStore((s) => s.logs);
   const activeTimer = useAppStore((s) => s.activeTimer);
   const openTaskForm = useAppStore((s) => s.openTaskForm);
   const openTaskActions = useAppStore((s) => s.openTaskActions);
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const nowLineRef = useRef<HTMLDivElement>(null);
 
   // Cosmetic tick only — elapsed is always recomputed from timestamps (§4.1).
   const tick = useTicker(true);
@@ -67,33 +115,50 @@ export function Timeline() {
   // Today's grid only: undated tasks (legacy "any day") plus tasks planned
   // for today. Dated future tasks live under Today → "Coming up" and on
   // their day in Overview — they must not occupy today's hour blocks.
-  const tasks = useMemo(
-    () =>
-      Object.values(tasksRecord).filter(
-        (t) => !t.archived && t.scheduledStart && (!t.scheduledDateKey || t.scheduledDateKey === todayKey())
-      ),
-    [tasksRecord]
-  );
+  const tasks = useMemo(() => {
+    const today = dateKey;
+    // Completed sessions are placed at their recorded times separately.
+    const completedToday = new Set(
+      Object.values(logsRecord)
+        .filter((l) => l.status === 'completed' && l.dateKey === today)
+        .map((l) => l.taskId),
+    );
+    return tasksForDay(tasksRecord, logsRecord, dateKey).filter(
+      (t) =>
+        !t.archived &&
+        !t.inboxed &&
+        t.scheduledStart &&
+        (parseTimeOfDay(t.scheduledStart) ?? 0) >= START_SECONDS &&
+        !completedToday.has(t.id),
+    );
+  }, [tasksRecord, logsRecord, dateKey]);
 
   // Latest session per task, TODAY (local day key — never a UTC-derived
   // key, which disagrees with log.dateKey for hours around midnight).
   // Re-computed on the cosmetic tick so the map rolls over at midnight.
   const latestLogMap = useMemo(
-    () => latestLogByTask(logsRecord, todayKey()),
-    [logsRecord, tick]
+    () => latestLogByTask(logsRecord, dateKey),
+    [logsRecord, dateKey]
   );
+  const completedBlocks = useMemo(() => completedWorkBlocks(tasksRecord, logsRecord, dateKey), [tasksRecord, logsRecord, dateKey]);
+  const gridStartHour = completedBlocks.reduce(
+    (hour, block) => Math.min(hour, START_HOUR + Math.floor(block.top / PX_PER_HOUR)),
+    START_HOUR,
+  );
+  const gridShift = (START_HOUR - gridStartHour) * PX_PER_HOUR;
 
   const positioned = useMemo(() => {
-    const sorted = [...tasks].sort(
-      (a, b) => (parseTimeOfDay(a.scheduledStart) ?? 0) - (parseTimeOfDay(b.scheduledStart) ?? 0)
-    );
+    const planned = tasks.map((task) => ({
+      task,
+      top: (((parseTimeOfDay(task.scheduledStart) ?? START_SECONDS) - START_SECONDS) / 3600) * PX_PER_HOUR,
+      height: Math.max(30, (task.expectedDurationMinutes / 60) * PX_PER_HOUR),
+    }));
+    const sorted = [...planned, ...completedBlocks].sort((a, b) => a.top - b.top);
     const out: Positioned[] = [];
     // Greedy lanes: a task whose block overlaps a previous one sits beside it.
     const laneEnds: number[] = [];
-    for (const task of sorted) {
-      const startSec = parseTimeOfDay(task.scheduledStart) ?? 0;
-      const top = (startSec / 3600) * PX_PER_HOUR;
-      const height = Math.max(30, (task.expectedDurationMinutes / 60) * PX_PER_HOUR);
+    for (const block of sorted) {
+      const { top, height } = block;
       let lane = laneEnds.findIndex((end) => end <= top + 8);
       if (lane === -1) {
         lane = laneEnds.length;
@@ -101,7 +166,7 @@ export function Timeline() {
       } else {
         laneEnds[lane] = top + height;
       }
-      out.push({ task, top, height, lane: Math.min(lane, 2), clusterMax: 0 });
+      out.push({ ...block, lane: Math.min(lane, 2), clusterMax: 0 });
     }
     // Resolve overlap clusters so side-by-side blocks split the width
     // instead of printing on top of each other.
@@ -114,7 +179,7 @@ export function Timeline() {
       p.clusterMax = max;
     }
     return out;
-  }, [tasks]);
+  }, [tasks, completedBlocks]);
 
   const commitMove = (taskId: string, prevStart: string | null, newStartSec: number) => {
     const hhmm = fmtSec(newStartSec);
@@ -145,30 +210,35 @@ export function Timeline() {
   // Running task must exist among scheduled tasks for the pill; if it is an
   // unscheduled task, the ActiveTimerCard still shows it globally.
   const runningTask = activeTimer ? tasksRecord[activeTimer.taskId] : undefined;
-  const runningScheduled = runningTask?.scheduledStart ? runningTask : undefined;
-  const nowSec = new Date().getHours() * 3600 + new Date().getMinutes() * 60;
-  const nowTop = (nowSec / 3600) * PX_PER_HOUR;
+  const runningScheduled = runningTask?.scheduledStart && tasks.some((t) => t.id === runningTask.id) ? runningTask : undefined;
+  const runningLog = activeTimer ? logsRecord[activeTimer.logId] : undefined;
+  const runningElapsedSec = runningLog ? logElapsedSeconds(runningLog) : null;
+  const runningPaused = runningLog ? isPausedLog(runningLog) : false;
+  const nowSec = secondsOfDay(new Date());
+  const nowTop = Math.max(0, (nowSec / 3600 - gridStartHour) * PX_PER_HOUR);
 
-  // Auto-scroll so "now" (or the first task) sits near the top of the
-  // viewport — mirrors Structured opening on the current moment.
+  // Scroll once on entry so the current time is visible without following
+  // it while the user browses. Other dates start at the top of their grid.
   useEffect(() => {
-    const firstTaskTop = positioned[0]?.top ?? nowTop;
-    const target = Math.min(nowTop, firstTaskTop);
-    const el = wrapperRef.current;
-    if (!el) return;
-    const absoluteTop = el.getBoundingClientRect().top + window.scrollY;
-    window.scrollTo({ top: Math.max(0, absoluteTop + target - 150), behavior: 'instant' as ScrollBehavior });
-    // Run once on mount only.
-  }, []);
+    if (dateKey !== todayKey()) return;
+    const currentOffset = nowLineRef.current?.offsetTop ?? 0;
+    const container = scrollContainerRef?.current;
+    if (container) {
+      container.scrollTo({ top: Math.max(0, currentOffset - container.clientHeight / 4), behavior: 'instant' });
+    } else if (wrapperRef.current) {
+      const absoluteTop = wrapperRef.current.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo({ top: Math.max(0, absoluteTop + currentOffset - 150), behavior: 'instant' });
+    }
+  }, [dateKey, scrollContainerRef]);
 
-  const hours = Array.from({ length: 24 }, (_, h) => h);
+  const hours = Array.from({ length: 24 - gridStartHour }, (_, index) => index + gridStartHour);
   const nowLabel = fmtDate(new Date(), 'HH:mm');
   return (
-    <div ref={wrapperRef} className="relative select-none" data-testid="timeline" data-tick={tick}>
-      <div className="relative" style={{ height: 24 * PX_PER_HOUR + 40 }}>
+    <div ref={wrapperRef} className="relative select-none overflow-hidden" data-testid="timeline" data-tick={tick} data-start-hour={gridStartHour}>
+      <div className="relative" style={{ height: (24 - gridStartHour) * PX_PER_HOUR + 60 }}>
         {/* Hour gridlines + labels */}
         {hours.map((h) => (
-          <div key={h} className="absolute inset-x-0" style={{ top: (h / 24) * (24 * PX_PER_HOUR) + 20 }}>
+          <div key={h} className="absolute inset-x-0" style={{ top: (h - gridStartHour) * PX_PER_HOUR + 20 }}>
             <span className="absolute left-0 w-12 pr-2 text-right text-[10px] font-medium tabular-nums text-muted-foreground/70" style={{ top: -6 }}>
               {String(h).padStart(2, '0')}:00
             </span>
@@ -177,29 +247,53 @@ export function Timeline() {
         ))}
 
         {/* Empty-hour tap targets — create a task prefilled at that hour */}
-        {hours.map((h) => (
+        {hours.filter((h) => h >= START_HOUR).map((h) => (
           <button
             key={`slot-${h}`}
             aria-label={`Add task at ${String(h).padStart(2, '0')}:00`}
-            onClick={() => openTaskForm(undefined, `${String(h).padStart(2, '0')}:00`)}
+            onClick={() => openTaskForm(undefined, `${String(h).padStart(2, '0')}:00`, dateKey)}
             className="absolute left-0 right-0 z-[1] cursor-pointer"
-            style={{ top: (h / 24) * (24 * PX_PER_HOUR) + 20, height: PX_PER_HOUR }}
+            style={{ top: (h - gridStartHour) * PX_PER_HOUR + 20, height: PX_PER_HOUR }}
           />
         ))}
 
         {/* Draggable, resizable task blocks */}
-        {positioned.map(({ task, top, height, lane, clusterMax }) => (
+        {positioned.map(({ task, top, height, lane, clusterMax, work }) => work ? (
+          <button
+            key={work.id}
+            type="button"
+            onClick={() => openTaskActions(task.id, work.dateKey)}
+            className="absolute z-10 flex items-start gap-2 overflow-hidden rounded-xl border bg-card px-2 py-1 text-left hover:bg-muted"
+            style={{
+              top: top + gridShift + 20 + BLOCK_GAP,
+              height: height - BLOCK_GAP * 2,
+              left: lane > 0 ? '56%' : GUTTER - 8,
+              right: lane > 0 ? 6 : clusterMax > lane ? `${(clusterMax - lane) * 46 + 4}%` : 8,
+            }}
+            aria-label={`${task.title}, completed work at ${fmtSec(work.startSec)}, ${formatDuration(work.durationSeconds)} tracked`}
+            data-testid={`timeline-work-${work.id}`}
+          >
+            <Check className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />
+            <span className="min-w-0">
+              <span className="block truncate text-xs font-semibold">{task.title}</span>
+              <span className="block truncate text-[11px] tabular-nums text-muted-foreground">
+                {fmtSec(work.startSec)} · {formatDuration(work.durationSeconds)} tracked
+              </span>
+            </span>
+          </button>
+        ) : (
           <DraggableTaskBlock
             key={task.id}
             task={task}
-            top={top + 20}
+            top={top + gridShift + 20}
             height={height}
             lane={lane}
             clusterMax={clusterMax}
             latestLog={latestLogMap.get(task.id)}
             isRunning={activeTimer?.taskId === task.id}
-            runningStartedAt={activeTimer?.taskId === task.id ? activeTimer.startedAt : null}
-            onOpen={() => openTaskActions(task.id)}
+            runningElapsedSec={activeTimer?.taskId === task.id ? runningElapsedSec : null}
+            runningPaused={activeTimer?.taskId === task.id && runningPaused}
+            onOpen={() => openTaskActions(task.id, dateKey)}
             onCommitMove={(sec) => commitMove(task.id, task.scheduledStart, sec)}
             onCommitResize={(min) => commitResize(task.id, task.expectedDurationMinutes, min)}
           />
@@ -208,9 +302,10 @@ export function Timeline() {
         {/* Running pill — Structured's tall colored capsule on the axis */}
         {runningScheduled && activeTimer && (
           <RunningPill
-            top={(parseTimeOfDay(runningScheduled.scheduledStart)! / 3600) * PX_PER_HOUR + 20}
+            top={(parseTimeOfDay(runningScheduled.scheduledStart)! / 3600 - gridStartHour) * PX_PER_HOUR + 20}
             plannedHeight={Math.max(36, (runningScheduled.expectedDurationMinutes / 60) * PX_PER_HOUR)}
-            startedAt={activeTimer.startedAt}
+            elapsedSec={runningElapsedSec ?? 0}
+            paused={runningPaused}
             plannedMinutes={runningScheduled.expectedDurationMinutes}
             color={runningScheduled.color}
             iconKey={runningScheduled.icon}
@@ -218,7 +313,7 @@ export function Timeline() {
         )}
 
         {/* Now line */}
-        <div className="pointer-events-none absolute inset-x-0 z-[30]" style={{ top: nowTop + 20 }} data-testid="now-line">
+        <div ref={nowLineRef} hidden={dateKey !== todayKey() || nowSec < gridStartHour * 3600} className="pointer-events-none absolute inset-x-0 z-[30]" style={{ top: nowTop + 20 }} data-testid="now-line">
           <span className="absolute left-0 grid w-12 place-items-center pr-1">
             <span className="rounded-full bg-primary px-1.5 py-px text-[9px] font-bold tabular-nums text-primary-foreground shadow-sm">
               {nowLabel}
@@ -256,7 +351,8 @@ function DraggableTaskBlock({
   clusterMax,
   latestLog,
   isRunning,
-  runningStartedAt,
+  runningElapsedSec,
+  runningPaused,
   onOpen,
   onCommitMove,
   onCommitResize,
@@ -268,7 +364,8 @@ function DraggableTaskBlock({
   clusterMax: number;
   latestLog: Log | undefined;
   isRunning: boolean;
-  runningStartedAt: number | null;
+  runningElapsedSec: number | null;
+  runningPaused: boolean;
   onOpen: () => void;
   onCommitMove: (newStartSec: number) => void;
   onCommitResize: (newMinutes: number) => void;
@@ -310,17 +407,21 @@ function DraggableTaskBlock({
   // Live remaining/over while running (display only — §4.1).
   let liveSubtitle: string | null = null;
   let elapsedFrac: number | null = null;
-  if (isRunning && runningStartedAt) {
-    const elapsed = (Date.now() - runningStartedAt) / 1000;
-    const remaining = durMin * 60 - elapsed;
-    liveSubtitle =
-      remaining >= 0 ? `${formatDuration(remaining)} remaining` : `${formatDuration(-remaining)} over plan`;
+  if (isRunning && runningElapsedSec != null) {
+    const elapsed = runningElapsedSec;
+    if (runningPaused) {
+      liveSubtitle = `Paused · ${formatDuration(elapsed)} tracked`;
+    } else {
+      const remaining = durMin * 60 - elapsed;
+      liveSubtitle =
+        remaining >= 0 ? `${formatDuration(remaining)} remaining` : `${formatDuration(-remaining)} over plan`;
+    }
     elapsedFrac = Math.min(1, elapsed / (durMin * 60));
   }
 
   // What the block can show without clipping (content lines ≈ 14/17/15px
-  // + 16px padding). Detail is mandatory now, so use it to make blocks
-  // self-explanatory: short blocks append it inline after the title,
+  // + 16px padding). Detail is optional, so when present use it to make
+  // blocks self-explanatory: short blocks append it inline after the title,
   // tall blocks get their own line — unless a status line takes over
   // once the session is running/done (reflection beats description).
   const hasStatusLine = !!liveSubtitle || notDone || completedToday;
@@ -331,8 +432,8 @@ function DraggableTaskBlock({
   const previewStartSec =
     drag?.moved && drag.mode === 'move'
       ? Math.min(
-          Math.max(0, Math.round((startSec / 60 + (drag.deltaY / PX_PER_HOUR) * 60) / SNAP_MIN) * SNAP_MIN * 60),
-          24 * 3600 - durMin * 60
+          Math.max(START_SECONDS, Math.round((startSec / 60 + (drag.deltaY / PX_PER_HOUR) * 60) / SNAP_MIN) * SNAP_MIN * 60),
+          Math.max(START_SECONDS, 24 * 3600 - durMin * 60)
         )
       : startSec;
   const previewMinutes =
@@ -464,7 +565,7 @@ function DraggableTaskBlock({
         compact && dragging && 'ring-1 ring-foreground/10'
       )}
       style={{
-        top: dragging && drag.mode === 'move' ? top + drag.deltaY : top + BLOCK_GAP,
+        top: dragging && drag.mode === 'move' ? top + ((previewStartSec - startSec) / 3600) * PX_PER_HOUR : top + BLOCK_GAP,
         height:
           dragging && drag.mode === 'resize'
             ? Math.max(26, height + drag.deltaY)
@@ -617,14 +718,16 @@ function DraggableTaskBlock({
 function RunningPill({
   top,
   plannedHeight,
-  startedAt,
+  elapsedSec,
+  paused,
   plannedMinutes,
   color,
   iconKey,
 }: {
   top: number;
   plannedHeight: number;
-  startedAt: number;
+  elapsedSec: number;
+  paused: boolean;
   plannedMinutes: number;
   color: Task['color'];
   iconKey: string;
@@ -632,7 +735,7 @@ function RunningPill({
   const meta = taskColorMeta(color);
   const { Icon } = iconMeta(iconKey);
   const height = Math.min(200, Math.max(40, plannedHeight));
-  const elapsedFrac = Math.min(1, (Date.now() - startedAt) / (plannedMinutes * 60_000));
+  const elapsedFrac = Math.min(1, elapsedSec / (plannedMinutes * 60));
 
   return (
     <motion.div
@@ -640,8 +743,16 @@ function RunningPill({
       animate={{ scaleY: 1, opacity: 1 }}
       transition={{ type: 'spring', stiffness: 300, damping: 24 }}
       className="pointer-events-none absolute z-20 flex w-9 items-start justify-center overflow-hidden rounded-full shadow-md"
-      style={{ top, height, left: 6, backgroundColor: meta.hex, transformOrigin: 'top' }}
+      style={{
+        top,
+        height,
+        left: 6,
+        backgroundColor: meta.hex,
+        transformOrigin: 'top',
+        opacity: paused ? 0.6 : 1,
+      }}
       data-testid="running-pill"
+      data-paused={paused || undefined}
       aria-hidden
     >
       <div className="absolute inset-x-0 top-0 bg-white/25 transition-all" style={{ height: `${elapsedFrac * 100}%` }} />

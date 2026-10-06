@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useRef, useState } from 'react';
-import { CalendarDays, CopyX, Palette, Trash2, X } from 'lucide-react';
+import { ChevronDown, CopyX, Palette, Star, Trash2, X } from 'lucide-react';
 import {
   FullScreenModal,
   ModalContent,
@@ -12,35 +12,39 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { useAccentColor } from '@/components/theme-provider';
+import { TaskPlanningFields, type PlanningDraft } from '@/components/task-planning-fields';
 import { useAppStore } from '@/store/use-app-store';
 import { toast } from 'sonner';
-import { planDayLabel, todayKey, tomorrowKey } from '@/lib/format';
-import { TASK_COLORS, TASK_COLOR_ORDER, TASK_ICONS, colorWithAlpha, iconMeta } from '@/lib/task-style';
+import { planDayLabel, parseDayKey, todayKey, tomorrowKey } from '@/lib/format';
+import { ALL_DAYS, HABIT_HORIZON_DAYS, WEEKDAYS, habitRepeatLabel, nextDayKey } from '@/lib/habits';
+import { TASK_COLORS, TASK_COLOR_ORDER, TASK_ICONS, iconMeta } from '@/lib/task-style';
 import { cn } from '@/lib/utils';
-import type { Task, TaskColor } from '@/types';
+import { tasksForDay, tasksForLater } from '@/lib/date-scope';
+import type { HabitInput, Task, TaskColor } from '@/types';
 
-const DURATION_CHIPS = [15, 30, 45, 60, 90, 120];
+const DURATION_CHIPS = [15, 30, 60];
 
-type DayChoice = 'today' | 'tomorrow' | 'pick' | 'any';
+type DayChoice = 'inbox' | 'today' | 'tomorrow' | 'pick' | 'any';
+type RepeatChoice = 'none' | 'daily' | 'weekdays' | 'weekly' | 'custom';
 
-/** Classify a dateKey into the form's day-choice chips. */
-function dayChoiceOf(key: string | null | undefined): DayChoice {
+/** Classify a repeat rule into the form's chips (custom keeps the stored days). */
+function repeatChoiceOf(days: number[]): RepeatChoice {
+  if (days.length === 7) return 'daily';
+  if (days.length === 5 && WEEKDAYS.every((day) => days.includes(day))) return 'weekdays';
+  if (days.length === 1) return 'weekly';
+  return days.length === 0 ? 'none' : 'custom';
+}
+
+/** Classify a task's day/inbox state into the form's chips. */
+function dayChoiceOf(key: string | null | undefined, inboxed = false): DayChoice {
+  if (inboxed) return 'inbox';
   if (key == null) return 'any';
   if (key === todayKey()) return 'today';
   if (key === tomorrowKey()) return 'tomorrow';
   return 'pick';
 }
 
-/**
- * Structured-style create/edit sheet: a full-width header tinted with the
- * task color (glyph + title live inside it), then scheduling and the
- * expected duration — the number every downstream estimate ratio is
- * measured against.
- *
- * Progressive disclosure: color and glyph pickers are hidden until asked
- * for — tap the banner background for colors, tap the glyph for icons —
- * so the form leads with what the task IS, not how it looks.
- */
 export function TaskFormSheet() {
   const open = useAppStore((s) => s.taskFormOpen);
   const editingTaskId = useAppStore((s) => s.editingTaskId);
@@ -50,7 +54,11 @@ export function TaskFormSheet() {
 
   return (
     <FullScreenModal open={open} onOpenChange={(o) => !o && closeTaskForm()}>
-      <ModalContent className="p-0" data-testid="task-form-sheet">
+      <ModalContent
+        variant="overlay"
+        className="top-[min(8dvh,3rem)] max-h-[calc(100dvh-min(8dvh,3rem)-1rem)] translate-y-0 p-0"
+        data-testid="task-form-sheet"
+      >
         {open && (
           <TaskFormFields
             key={editingTaskId ?? 'new'}
@@ -71,32 +79,59 @@ function TaskFormFields(
   const updateTask = useAppStore((s) => s.updateTask);
   const deleteTask = useAppStore((s) => s.deleteTask);
   const prefill = useAppStore((s) => s.taskFormPrefill);
+  const breakdown = useAppStore((s) => s.taskFormBreakdown);
   const tasks = useAppStore((s) => s.tasks);
+  const logs = useAppStore((s) => s.logs);
+  const habits = useAppStore((s) => s.habits);
+  const createHabit = useAppStore((s) => s.createHabit);
+  const updateHabit = useAppStore((s) => s.updateHabit);
+  const stopHabit = useAppStore((s) => s.stopHabit);
+  const linkedHabit = task?.habitId ? habits[task.habitId] : undefined;
 
   const isEdit = !!task;
+  const [planning, setPlanning] = useState<PlanningDraft>({ planningMode: breakdown ? 'thoughtful' : task?.planningMode ?? 'quick', priority: task?.priority ?? null, outcome: task?.outcome ?? '', steps: task?.steps ?? [] });
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [title, setTitle] = useState(task?.title ?? '');
   const [detail, setDetail] = useState(task?.detail ?? '');
   const [category, setCategory] = useState(task?.category ?? '');
-  const [color, setColor] = useState<TaskColor>(task?.color ?? 'coral');
+  const accentColor = useAccentColor((state) => state.accentColor);
+  const [color, setColor] = useState<TaskColor>(task?.color ?? accentColor);
   const [iconKey, setIconKey] = useState(task?.icon ?? 'alarm');
   const [minutes, setMinutes] = useState(String(task?.expectedDurationMinutes ?? 30));
-  const [scheduled, setScheduled] = useState(isEdit ? !!task.scheduledStart : true);
+  // Start time is optional: only a timeline tap (prefill) or an edit that had
+  // one turns the switch on by default.
+  const [scheduled, setScheduled] = useState(isEdit ? !!task.scheduledStart : prefill != null);
   const [time, setTime] = useState(task?.scheduledStart ?? prefill ?? '09:00');
-  // Day planning: which day this task belongs to. "any" = undated (legacy:
-  // stays on Today's timeline every day), "pick" = a chosen calendar date.
-  const initialDayKey = isEdit ? task.scheduledDateKey ?? null : prefillDateKey ?? todayKey();
-  const [dayChoice, setDayChoice] = useState<DayChoice>(() => dayChoiceOf(initialDayKey));
+  // New tasks belong to today or the day selected in Weekly. "inbox" is
+  // the stored For later state; "any" preserves legacy undated tasks.
+  const initialDayKey = isEdit ? task.scheduledDateKey ?? null : prefillDateKey ?? null;
+  const initialDayChoice: DayChoice = isEdit
+    ? dayChoiceOf(initialDayKey, task.inboxed)
+    : prefillDateKey
+      ? dayChoiceOf(prefillDateKey)
+      : 'today';
+  const [dayChoice, setDayChoice] = useState<DayChoice>(initialDayChoice);
   const [pickedDate, setPickedDate] = useState(() =>
-    dayChoiceOf(initialDayKey) === 'pick' ? (initialDayKey ?? '') : ''
+    initialDayChoice === 'pick' ? (initialDayKey ?? '') : ''
   );
   const [titleError, setTitleError] = useState<string | null>(null);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [repeat, setRepeat] = useState<RepeatChoice>(() =>
+    linkedHabit ? repeatChoiceOf(linkedHabit.daysOfWeek) : 'none',
+  );
   /** Which on-demand picker is open — none by default, content comes first. */
   const [panel, setPanel] = useState<'none' | 'color' | 'icon'>('none');
 
-  const togglePanel = (p: 'color' | 'icon') => setPanel((cur) => (cur === p ? 'none' : p));
+  const formBodyRef = useRef<HTMLDivElement>(null);
+  const togglePanel = (picker: 'color' | 'icon') => {
+    if (panel === picker) {
+      setPanel('none');
+    } else {
+      setPanel(picker);
+      formBodyRef.current?.scrollTo({ top: 0 });
+    }
+  };
 
-  // Effective planned day for the current chip selection.
+  // Effective planned day for the current chip selection (Inbox = null).
   const dayKey: string | null =
     dayChoice === 'today'
       ? todayKey()
@@ -106,6 +141,22 @@ function TaskFormFields(
           ? pickedDate || null
           : null;
   const dayIsToday = dayKey === todayKey();
+  const dayLocked = !!linkedHabit && repeat !== 'none';
+
+  const chooseDay = (choice: DayChoice) => {
+    setDayChoice(choice);
+    if (choice === 'inbox') setScheduled(false);
+    if (choice === 'pick' && !pickedDate) setPickedDate(tomorrowKey());
+  };
+
+  // Repeating tasks need a concrete start day; switching a repeat on while
+  // Inbox / "Any day" is selected moves the plan to today.
+  const chooseRepeat = (next: RepeatChoice) => {
+    setRepeat(next);
+    if (next !== 'none' && (dayChoice === 'any' || dayChoice === 'inbox')) {
+      setDayChoice('today');
+    }
+  };
 
   const meta = TASK_COLORS[color];
   const ActiveIcon = iconMeta(iconKey).Icon;
@@ -117,14 +168,14 @@ function TaskFormFields(
     if (isEdit) return null;
     const norm = title.trim().toLowerCase();
     if (!norm) return null;
-    const clash = Object.values(tasks).find(
+    const candidates = dayChoice === 'inbox' ? tasksForLater(tasks, logs, todayKey()) : tasksForDay(tasks, logs, dayKey ?? todayKey());
+    const clash = candidates.find(
       (t) =>
         !t.archived &&
-        t.title.trim().toLowerCase() === norm &&
-        (t.scheduledDateKey == null || t.scheduledDateKey === dayKey || dayKey == null),
+        t.title.trim().toLowerCase() === norm,
     );
     return clash ? clash.title.trim() : null;
-  }, [tasks, title, dayKey, isEdit]);
+  }, [tasks, logs, title, dayKey, isEdit, dayChoice]);
 
   // Re-entry guard: a double-tap on the save button must not create the
   // task twice (the sheet closes right after, but both taps land first).
@@ -134,133 +185,224 @@ function TaskFormFields(
     if (submittingRef.current) return;
     const trimmed = title.trim();
     const trimmedDetail = detail.trim();
+    if (planning.steps.some((s) => !s.title.trim() || (s.minutes != null && (!Number.isFinite(s.minutes) || s.minutes < 1 || s.minutes > 1440)))) {
+      toast.error('Give each step a title and a valid duration, or remove the empty step.');
+      return;
+    }
     const mins = Math.round(Number(minutes));
     if (!trimmed) {
       setTitleError('Give the task a name');
-      return;
-    }
-    if (!trimmedDetail) {
-      setDetailError('Say exactly what this session involves');
       return;
     }
     if (!Number.isFinite(mins) || mins < 1 || mins > 24 * 60) {
       toast.error('Expected duration must be between 1 and 1440 minutes');
       return;
     }
+    const repeatDays =
+      repeat === 'daily'
+        ? ALL_DAYS
+        : repeat === 'weekdays'
+          ? WEEKDAYS
+          : repeat === 'weekly'
+            ? [parseDayKey(dayKey ?? todayKey()).getDay()]
+            : repeat === 'custom'
+              ? linkedHabit?.daysOfWeek ?? null
+              : null;
+    // A brand-new habit starts on the selected day. Converting an existing
+    // task keeps that task as the first occurrence, so materialization starts
+    // the day after it (no duplicate occurrence for the same date).
+    const taskDateKey = dayKey ?? todayKey();
+    const startDateKey = linkedHabit
+      ? linkedHabit.startDateKey
+      : isEdit
+        ? nextDayKey(taskDateKey)
+        : taskDateKey;
     const input = {
+      ...planning,
+      steps: planning.steps.map((s) => ({ ...s, title: s.title.trim() })),
       title: trimmed,
       category: category.trim() ? category.trim() : null,
       detail: trimmedDetail,
       expectedDurationMinutes: mins,
-      scheduledStart: scheduled ? time : null,
-      scheduledDateKey: dayKey,
+      scheduledStart: scheduled && dayChoice !== 'inbox' ? time : null,
+      scheduledDateKey: repeatDays ? taskDateKey : dayKey,
+      // Inbox is a destination, not a side effect: leaving the Inbox chip
+      // (or repeating) organises the task.
+      inboxed: dayChoice === 'inbox',
       color,
       icon: iconKey,
+    };
+    const habitInput: HabitInput = {
+      ...planning,
+      steps: planning.steps.map((s) => ({ ...s, title: s.title.trim(), done: false })),
+      title: trimmed,
+      category: input.category,
+      detail: trimmedDetail,
+      expectedDurationMinutes: mins,
+      scheduledStart: input.scheduledStart,
+      color,
+      icon: iconKey,
+      daysOfWeek: repeatDays ?? [],
+      startDateKey,
     };
     if (isEdit) {
       submittingRef.current = true;
       updateTask(task.id, input);
-      toast.success('Task updated');
+      if (repeatDays) {
+        if (linkedHabit) updateHabit(linkedHabit.id, habitInput);
+        else createHabit(habitInput, { linkTaskId: task.id });
+        toast.success('Repeating task updated', {
+          description: habitRepeatLabel(repeatDays),
+        });
+      } else {
+        if (linkedHabit) stopHabit(linkedHabit.id);
+        toast.success(
+          linkedHabit ? 'Repeating stopped — tasks kept as one-offs' : 'Task updated',
+        );
+      }
     } else {
       submittingRef.current = true;
-      addTask(input);
-      const when = dayKey && !dayIsToday ? `${planDayLabel(dayKey)}${scheduled ? ` ${time}` : ''}` : scheduled ? time : null;
-      toast.success('Task planned', {
-        description: `"${trimmed}" · ${when ? `${when} · ` : ''}${mins}m expected${
-          dayKey && !dayIsToday ? ' — find it under Coming up' : ''
-        }`,
-      });
+      if (repeatDays) {
+        createHabit(habitInput);
+        toast.success('Repeating task planned', {
+          description: `${habitRepeatLabel(repeatDays)} · ${mins}m expected`,
+        });
+      } else {
+        addTask(input);
+        if (dayChoice === 'inbox') {
+          toast.success('Saved for later');
+        } else {
+          const when =
+            dayKey && !dayIsToday
+              ? `${planDayLabel(dayKey)}${scheduled ? ` ${time}` : ''}`
+              : scheduled
+                ? time
+                : null;
+          toast.success('Task added', { description: when ?? undefined });
+        }
+      }
     }
+    if (dayKey) useAppStore.getState().setPlannerDate(dayKey);
+    useAppStore.getState().setActiveTab('week');
     onCancel();
   };
 
-  return (
-    <div className="flex min-h-0 w-full flex-1 flex-col">
-      <ModalTitle className="sr-only">{isEdit ? 'Edit task' : 'New task'}</ModalTitle>
-      <ModalDescription className="sr-only">Task details</ModalDescription>
+  const important = planning.priority === 'mit';
 
-      {/* Colored header — tap the background for color options */}
-      <div
-        onClick={() => togglePanel('color')}
-        className="relative shrink-0 cursor-pointer px-4 pb-3 pt-[max(env(safe-area-inset-top),0.5rem)] text-white transition-colors"
-        style={{ backgroundColor: meta.hex }}
-        data-testid="form-header"
-      >
-        <div className="mx-auto w-full max-w-md">
-        <div className="flex items-center justify-between">
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onCancel();
-            }}
-            aria-label="Close"
-            data-testid="form-close"
-            className="grid size-8 place-items-center rounded-full bg-white/25 transition-colors hover:bg-white/35"
-          >
-            <X className="size-4" />
-          </button>
-          {scheduled && (
-            <span className="rounded-full bg-white/25 px-2.5 py-1 text-[11px] font-semibold tabular-nums">
-              {dayKey && !dayIsToday ? `${planDayLabel(dayKey)} · ` : ''}
-              {time} · {minutes}m
-            </span>
-          )}
-        </div>
-        <div className="mt-2.5 flex items-center gap-2.5">
-          {/* Glyph trigger — tap to list icons */}
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              togglePanel('icon');
-            }}
-            aria-label="Change icon"
-            aria-expanded={panel === 'icon'}
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-white/25 transition-colors hover:bg-white/35"
-            data-testid="icon-trigger"
-          >
-            <ActiveIcon className="size-5" aria-hidden />
-          </button>
-          <input
-            value={title}
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => {
-              setTitle(e.target.value);
-              setTitleError(null);
-            }}
-            onKeyDown={(e) => e.key === 'Enter' && submit()}
-            placeholder="What will you work on?"
-            autoFocus={!isEdit}
-            aria-invalid={!!titleError}
-            aria-label="Task title"
-            className="w-full bg-transparent text-base font-bold text-white placeholder-white/60 outline-none"
-            data-testid="task-title-input"
+  const startTimeFields = (
+    <div>
+      <div className="flex min-h-11 items-center justify-between gap-3">
+        <Label htmlFor="task-scheduled" className="text-sm">Choose a start time</Label>
+        <Switch
+          id="task-scheduled"
+          checked={scheduled}
+          onCheckedChange={(next) => {
+            setScheduled(next);
+            // Giving an Inbox task a time puts it on Today's timeline.
+            if (next && dayChoice === 'inbox') setDayChoice('today');
+          }}
+          data-testid="task-scheduled-switch"
+        />
+      </div>
+      {scheduled && (
+        <div className="mt-1">
+          <Label htmlFor="task-time" className="sr-only">Starts at</Label>
+          <Input
+            id="task-time"
+            type="time"
+            value={time}
+            onChange={(event) => setTime(event.target.value)}
+            data-testid="task-time-input"
           />
         </div>
-        {titleError && <p className="mt-1.5 text-xs font-medium text-white/90">{titleError}</p>}
-        {/* Subtle affordance — shown only while both pickers are closed */}
-        {panel === 'none' && (
+      )}
+    </div>
+  );
+
+  const quickDays: { id: DayChoice; label: string }[] = [
+    { id: 'today', label: 'Today' },
+    { id: 'tomorrow', label: 'Tomorrow' },
+    { id: 'inbox', label: 'For later' },
+  ];
+  if (dayChoice === 'pick' && pickedDate) quickDays.push({ id: 'pick', label: planDayLabel(pickedDate) });
+
+  return (
+    <div className="flex min-h-0 flex-col">
+      <div className="relative z-10 shrink-0 px-5 pb-3 pt-3" data-testid="form-header">
+        <div className="flex items-center">
+          <ModalTitle className="mr-auto text-xl font-semibold">{isEdit ? 'Edit task' : 'Add a task'}</ModalTitle>
           <button
-            onClick={(e) => {
-              e.stopPropagation();
-              togglePanel('color');
-            }}
-            className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-white/70 transition-colors hover:text-white"
-            data-testid="style-hint"
+            type="button"
+            onClick={() => togglePanel('color')}
+            aria-label="Change color"
+            aria-expanded={panel === 'color'}
+            aria-controls={panel === 'color' ? 'task-color-panel' : undefined}
+            title="Color"
+            className="grid size-11 shrink-0 place-items-center rounded-lg hover:bg-muted aria-expanded:bg-muted"
           >
-            <Palette className="size-3" aria-hidden />
-            Tap the banner to change color · the icon to change glyph
+            <Palette className="size-5" style={{ color: meta.hex }} aria-hidden />
           </button>
-        )}
+          <button
+            type="button"
+            onClick={() => togglePanel('icon')}
+            aria-label="Change icon"
+            aria-expanded={panel === 'icon'}
+            aria-controls={panel === 'icon' ? 'task-icon-panel' : undefined}
+            title="Icon"
+            className="grid size-11 shrink-0 place-items-center rounded-lg hover:bg-muted aria-expanded:bg-muted"
+            data-testid="icon-trigger"
+          >
+            <ActiveIcon className="size-5 text-muted-foreground" aria-hidden />
+          </button>
+          <button type="button" onClick={onCancel} aria-label="Close" data-testid="form-close" className="grid size-11 shrink-0 place-items-center">
+            <X className="size-5" aria-hidden />
+          </button>
         </div>
+        <ModalDescription className="sr-only">Name and schedule a task.</ModalDescription>
+        <Label htmlFor="task-title" className="sr-only">Task title</Label>
+        <div className="mt-2 flex items-center gap-2">
+          <Input
+            id="task-title"
+            autoFocus={!isEdit}
+            value={title}
+            onChange={(event) => {
+              setTitle(event.target.value);
+              setTitleError(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) submit();
+            }}
+            placeholder="Task name"
+            className="h-12 min-w-0"
+            aria-invalid={!!titleError}
+            aria-describedby={titleError ? 'task-title-error' : undefined}
+            data-testid="task-title-input"
+          />
+          <button
+            type="button"
+            aria-label="Important"
+            aria-pressed={important}
+            title={important ? 'Remove importance' : 'Mark important'}
+            onClick={() => setPlanning((current) => ({
+              ...current,
+              priority: current.priority === 'mit' ? null : 'mit',
+            }))}
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted aria-pressed:bg-amber-500/10 aria-pressed:text-amber-700 dark:aria-pressed:text-amber-400"
+            data-testid="importance-toggle"
+          >
+            <Star className={cn('size-5', important && 'fill-current')} aria-hidden />
+          </button>
+        </div>
+        {titleError && <p id="task-title-error" role="alert" className="mt-2 text-sm text-destructive">{titleError}</p>}
       </div>
 
-      <div className="mx-auto min-h-0 w-full max-w-md flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pb-3 pt-3.5">
-        {/* Color — appears only when the banner is tapped */}
+      <div ref={formBodyRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-5 pb-2">
         {panel === 'color' && (
-          <div data-testid="color-panel">
+          <div id="task-color-panel" data-testid="color-panel">
             <div className="flex items-center justify-between">
               <Label className="text-xs uppercase tracking-wide text-muted-foreground">Color</Label>
               <button
+                type="button"
                 onClick={() => setPanel('none')}
                 className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                 data-testid="color-panel-done"
@@ -271,6 +413,7 @@ function TaskFormFields(
             <div className="mt-2 flex flex-wrap gap-2.5" data-testid="color-picker">
               {TASK_COLOR_ORDER.map((key) => (
                 <button
+                  type="button"
                   key={key}
                   onClick={() => setColor(key)}
                   aria-label={TASK_COLORS[key].label}
@@ -286,12 +429,12 @@ function TaskFormFields(
           </div>
         )}
 
-        {/* Icon — appears only when the glyph is tapped */}
         {panel === 'icon' && (
-          <div data-testid="icon-panel">
+          <div id="task-icon-panel" data-testid="icon-panel">
             <div className="flex items-center justify-between">
               <Label className="text-xs uppercase tracking-wide text-muted-foreground">Icon</Label>
               <button
+                type="button"
                 onClick={() => setPanel('none')}
                 className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                 data-testid="icon-panel-done"
@@ -299,11 +442,12 @@ function TaskFormFields(
                 Done
               </button>
             </div>
-            <div className="mt-2 grid max-h-[168px] grid-cols-6 gap-2 overflow-y-auto pr-1" data-testid="icon-picker">
+            <div className="mt-2 grid max-h-[168px] grid-cols-[repeat(auto-fill,minmax(2.5rem,1fr))] gap-2 overflow-y-auto pr-1" data-testid="icon-picker">
               {TASK_ICONS.map(({ key, Icon, label }) => {
                 const selected = key === iconKey;
                 return (
                   <button
+                    type="button"
                     key={key}
                     onClick={() => setIconKey(key)}
                     aria-label={label}
@@ -321,211 +465,200 @@ function TaskFormFields(
             </div>
           </div>
         )}
-
-        {/* Specific detail — mandatory: it is what makes a timeline block
-            self-explanatory later ("Math" alone says nothing). Grows with
-            content — room for a couple of sentences without taking over
-            the form; past that it scrolls. Enter wraps lines here; the
-            pinned Save button submits. */}
-        <div className="grid gap-1.5">
-          <Label htmlFor="task-detail">Specific detail</Label>
-          <Textarea
-            id="task-detail"
-            value={detail}
-            onChange={(e) => {
-              setDetail(e.target.value);
-              setDetailError(null);
-            }}
-            rows={2}
-            aria-invalid={!!detailError}
-            data-testid="task-detail-input"
-            className="max-h-[168px] min-h-[76px] resize-none overflow-y-auto"
-            placeholder="What exactly does done look like?"
-          />
-          {detailError && <p className="text-xs font-medium text-destructive">{detailError}</p>}
-        </div>
-
-        {/* Scheduling — one grouped card; the time fields slide in when on */}
-        <div className="overflow-hidden rounded-xl border">
-          <div className="flex items-center justify-between px-3.5 py-3">
-            <div>
-              <Label htmlFor="task-scheduled" className="text-sm">Scheduled time</Label>
-              <p className="mt-0.5 text-xs text-muted-foreground">Place it on the day timeline</p>
-            </div>
-            <Switch
-              id="task-scheduled"
-              checked={scheduled}
-              onCheckedChange={setScheduled}
-              data-testid="task-scheduled-switch"
-            />
-          </div>
-
-          {/* Day — which day the plan belongs to (timed and anytime tasks both) */}
-          <div className="border-t px-3.5 py-3">
-            <div className="flex items-center gap-1.5">
-              <CalendarDays className="size-3.5 text-muted-foreground" aria-hidden />
-              <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Day
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-1.5" data-testid="day-chips">
-              {([
-                { id: 'today', label: 'Today' },
-                { id: 'tomorrow', label: 'Tomorrow' },
-                {
-                  id: 'pick',
-                  label:
-                    dayChoice === 'pick' && pickedDate ? planDayLabel(pickedDate) : 'Pick a date…',
-                },
-                { id: 'any', label: 'Any day' },
-              ] as Array<{ id: DayChoice; label: string }>).map(({ id, label }) => {
-                const selected = dayChoice === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      setDayChoice(id);
-                      if (id === 'pick' && !pickedDate) setPickedDate(tomorrowKey());
-                    }}
-                    aria-pressed={selected}
-                    title={
-                      id === 'any'
-                        ? 'No fixed day — stays on Today\u2019s timeline until done'
-                        : undefined
-                    }
-                    className={cn(
-                      'rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors',
-                      selected ? 'text-white' : 'border-border text-muted-foreground hover:bg-muted/60'
-                    )}
-                    style={selected ? { backgroundColor: meta.hex, borderColor: meta.hex } : undefined}
-                    data-testid={`day-chip-${id}`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-            {dayChoice === 'pick' && (
-              <Input
-                type="date"
-                value={pickedDate}
-                onChange={(e) => setPickedDate(e.target.value || tomorrowKey())}
-                className="mt-2"
-                aria-label="Pick a date"
-                data-testid="day-date-input"
-              />
-            )}
-          </div>
-          <div
-            aria-hidden={!scheduled}
-            inert={!scheduled}
-            className={cn(
-              'grid transition-[grid-template-rows] duration-300 ease-[cubic-bezier(.32,.72,0,1)]',
-              scheduled ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]',
-            )}
-          >
-            <div className="overflow-hidden">
-              <div className="border-t px-3.5 py-3">
-                {scheduled ? (
-                  /* min-w-0 lets the inputs shrink instead of overflowing their
-                     track — on phones the raw intrinsic input width made
-                     "Expected (min)" print on top of "Starts at". Below 420px
-                     the two fields stack for comfortable touch targets. */
-                  <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2">
-                    <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="task-time">Starts at</Label>
-                      <Input
-                        id="task-time"
-                        type="time"
-                        value={time}
-                        onChange={(e) => setTime(e.target.value)}
-                        data-testid="task-time-input"
-                      />
-                    </div>
-                    <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="task-minutes">Expected (min)</Label>
-                      <Input
-                        id="task-minutes"
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={1440}
-                        value={minutes}
-                        onChange={(e) => setMinutes(e.target.value)}
-                        data-testid="task-minutes-input"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="task-minutes-anytime">Expected duration (minutes)</Label>
-                    <Input
-                      id="task-minutes-anytime"
-                      type="number"
-                      inputMode="numeric"
-                      min={1}
-                      max={1440}
-                      value={minutes}
-                      onChange={(e) => setMinutes(e.target.value)}
-                      data-testid="task-minutes-input"
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Quick durations */}
-        <div className="flex flex-wrap gap-2">
-          {DURATION_CHIPS.map((m) => (
+        <div className="flex flex-wrap gap-2" aria-label="When to do it">
+          {quickDays.map(({ id, label }) => (
             <button
-              key={m}
-              onClick={() => setMinutes(String(m))}
+              key={id}
+              type="button"
+              onClick={() => chooseDay(id)}
+              disabled={dayLocked || (id === 'inbox' && repeat !== 'none')}
+              aria-pressed={dayChoice === id}
               className={cn(
-                'rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors',
-                Number(minutes) === m ? 'text-white' : 'border-border text-muted-foreground hover:bg-muted/60'
+                'min-h-11 rounded-lg px-3 text-sm font-medium disabled:opacity-50',
+                dayChoice === id ? 'bg-primary/10 text-primary' : 'bg-muted/50 text-muted-foreground hover:bg-muted',
               )}
-              style={Number(minutes) === m ? { backgroundColor: meta.hex, borderColor: meta.hex } : undefined}
+              data-testid={id === 'pick' ? undefined : `day-chip-${id}`}
             >
-              {m < 60 ? `${m}m` : m % 60 === 0 ? `${m / 60}h` : `${Math.floor(m / 60)}h ${m % 60}m`}
+              {label}
             </button>
           ))}
         </div>
-
-        <div className="grid gap-1.5">
-          <Label htmlFor="task-category">List / category (optional)</Label>
-          <Input
-            id="task-category"
-            value={category}
-            onChange={(e) => setCategory(e.target.value)}
-            placeholder="Focus, Admin…"
-          />
+        {startTimeFields}
+        <div className="flex items-center gap-2">
+          <Label htmlFor="block-minutes" className="mr-auto">Duration</Label>
+          <div className="flex shrink-0 items-center rounded-lg border border-input has-[input:focus-visible]:ring-1 has-[input:focus-visible]:ring-ring/50" role="group" aria-label="Duration controls">
+            <input
+              id="block-minutes"
+              aria-label="Duration in minutes"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={1440}
+              value={minutes}
+              onChange={(event) => setMinutes(event.target.value)}
+              className="h-10 w-12 rounded-l-lg bg-transparent pl-2 pr-0 text-right text-base tabular-nums outline-none md:text-sm [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+            />
+            <span className="pl-1 pr-2 text-sm text-muted-foreground" aria-hidden>min</span>
+            <details className="group relative">
+              <summary
+                aria-label="Duration presets"
+                title="Duration presets"
+                className="grid size-10 cursor-pointer list-none place-items-center rounded-r-lg text-muted-foreground hover:bg-muted group-open:bg-muted [&::-webkit-details-marker]:hidden"
+              >
+                <ChevronDown className="size-4 group-open:rotate-180" aria-hidden />
+              </summary>
+              <div className="absolute right-0 top-full z-10 mt-1 w-32 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
+                {DURATION_CHIPS.map((duration) => (
+                  <button
+                    key={duration}
+                    type="button"
+                    onClick={(event) => {
+                      setMinutes(String(duration));
+                      const menu = event.currentTarget.closest('details');
+                      if (menu) {
+                        menu.open = false;
+                        menu.querySelector('summary')?.focus();
+                      }
+                    }}
+                    aria-pressed={Number(minutes) === duration}
+                    className="min-h-10 w-full rounded-md px-2 text-left text-sm hover:bg-muted aria-pressed:font-semibold"
+                  >
+                    {duration === 60 ? '1 hour' : `${duration} min`}
+                  </button>
+                ))}
+              </div>
+            </details>
+          </div>
         </div>
+        <TaskPlanningFields value={planning} onChange={setPlanning} minutes={Number(minutes)} title={title} />
+
+        <details
+          className="group border-t"
+          onToggle={(event) => setOptionsOpen(event.currentTarget.open)}
+          data-testid="task-more-options"
+        >
+          <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+            More options
+            <ChevronDown className="size-4 text-muted-foreground group-open:rotate-180" aria-hidden />
+          </summary>
+          <div className="space-y-4 pb-3 pt-1">
+            <div className="flex items-center gap-2" data-testid="day-chips">
+              <button
+                type="button"
+                onClick={() => chooseDay('pick')}
+                disabled={dayLocked}
+                aria-pressed={dayChoice === 'pick'}
+                aria-controls={dayChoice === 'pick' ? 'task-date' : undefined}
+                className="min-h-10 shrink-0 rounded-lg border px-2.5 text-sm aria-pressed:border-primary aria-pressed:text-primary disabled:opacity-50"
+                data-testid="day-chip-pick"
+              >
+                Pick a date
+              </button>
+              {dayChoice === 'pick' && (
+                <Input
+                  id="task-date"
+                  type="date"
+                  value={pickedDate}
+                  onChange={(event) => setPickedDate(event.target.value || tomorrowKey())}
+                  disabled={dayLocked}
+                  aria-label="Task date"
+                  className="h-10 w-0 min-w-0 flex-1 px-2"
+                  data-testid="day-date-input"
+                />
+              )}
+            </div>
+            <div>
+              <p className="text-sm font-medium">Repeat</p>
+              <div className="mt-2 flex flex-wrap gap-1.5" data-testid="repeat-chips">
+                {([
+                  { id: 'none', label: 'Once' },
+                  { id: 'daily', label: 'Every day' },
+                  { id: 'weekdays', label: 'Weekdays' },
+                  { id: 'weekly', label: 'Weekly' },
+                ] as Array<{ id: RepeatChoice; label: string }>).map(({ id, label }) => {
+                  const selected = repeat === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => chooseRepeat(id)}
+                      aria-pressed={selected}
+                      className={cn(
+                        'rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors',
+                        selected ? 'text-white' : 'border-border text-muted-foreground hover:bg-muted/60'
+                      )}
+                      style={selected ? { backgroundColor: meta.hex, borderColor: meta.hex } : undefined}
+                      data-testid={`repeat-chip-${id}`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              {repeat !== 'none' && (
+                <p className="mt-2 text-[11px] leading-snug text-muted-foreground">
+                  {repeat === 'daily'
+                    ? 'Every day.'
+                    : repeat === 'weekdays'
+                      ? 'Monday to Friday.'
+                      : `${habitRepeatLabel(
+                          repeat === 'weekly'
+                            ? [parseDayKey(dayKey ?? todayKey()).getDay()]
+                            : linkedHabit?.daysOfWeek ?? [],
+                        )}.`}{' '}
+                  Occurrences are planned {HABIT_HORIZON_DAYS} days ahead; future edits update
+                  them.
+                </p>
+              )}
+              {linkedHabit && repeat !== 'none' && (
+                <button
+                  type="button"
+                  onClick={() => setRepeat('none')}
+                  className="mt-2 text-[11px] font-semibold text-destructive transition-colors hover:underline"
+                  data-testid="repeat-stop"
+                >
+                  Stop repeating (keep tasks as one-offs)
+                </button>
+              )}
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="task-detail">Details</Label>
+              <Textarea
+                id="task-detail"
+                value={detail}
+                onChange={(event) => setDetail(event.target.value)}
+                rows={2}
+                data-testid="task-detail-input"
+                className="max-h-[168px] min-h-[76px] resize-none overflow-y-auto"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="task-category">Category</Label>
+              <Input id="task-category" value={category} onChange={(event) => setCategory(event.target.value)} />
+            </div>
+          </div>
+        </details>
       </div>
 
-      {/* Pinned footer — Continue is always reachable without scrolling */}
-      <div className="shrink-0 border-t bg-background px-4 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-3">
-        <div className="mx-auto w-full max-w-md">
-          {duplicateTitle && (
-            <div
-              data-testid="form-duplicate-warning"
-              className="mb-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[13px] leading-snug text-amber-700 dark:text-amber-400"
-            >
-              <CopyX className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-              <span>
-                “{duplicateTitle}” already exists on this day's plan — saving will create a second
-                copy.
-              </span>
-            </div>
-          )}
-          <div className="flex gap-2">
+      <div className="shrink-0 border-t bg-background px-5 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-3">
+        {duplicateTitle && (optionsOpen || planning.planningMode === 'thoughtful' || prefill != null) && (
+          <div
+            data-testid="form-duplicate-warning"
+            className="mb-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[13px] leading-snug text-amber-700 dark:text-amber-400"
+          >
+            <CopyX className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span>“{duplicateTitle}” already exists on this day's plan. Saving will create a second copy.</span>
+          </div>
+        )}
+        <div className="flex gap-2">
           {isEdit && (
             <button
+              type="button"
               onClick={() => {
                 deleteTask(task.id);
-                toast.success('Task deleted');
+                toast.success(
+                  task.habitId ? "Occurrence deleted — it won't be recreated" : 'Task deleted',
+                );
                 onCancel();
               }}
               className="grid size-12 shrink-0 place-items-center rounded-xl border border-destructive/30 text-destructive transition-colors hover:bg-destructive/10"
@@ -536,14 +669,14 @@ function TaskFormFields(
             </button>
           )}
           <button
+            type="button"
             onClick={submit}
-            className="h-12 w-full rounded-xl text-[15px] font-bold text-white transition-transform active:scale-[0.99]"
-            style={{ backgroundColor: meta.hex, boxShadow: `0 6px 18px ${colorWithAlpha(meta.hex, '40')}` }}
+            disabled={!title.trim()}
+            className="min-h-12 w-full rounded-xl bg-primary px-4 font-semibold text-primary-foreground disabled:opacity-40"
             data-testid="task-submit"
           >
-            {isEdit ? 'Save changes' : 'Continue'}
+            {isEdit ? 'Save changes' : 'Add task'}
           </button>
-          </div>
         </div>
       </div>
     </div>

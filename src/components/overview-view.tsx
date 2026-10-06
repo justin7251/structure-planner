@@ -16,11 +16,13 @@ import {
 } from 'date-fns';
 import { useAppStore } from '@/store/use-app-store';
 import { LogRow } from '@/components/log-row';
-import { friendlyDayLabel, formatDuration, parseDayKey, planDayLabel } from '@/lib/format';
+import { ChallengeTracker } from '@/components/challenge-tracker';
+import { friendlyDayLabel, formatDuration, parseDayKey, planDayLabel, todayKey } from '@/lib/format';
 import { iconMeta, taskColorMeta } from '@/lib/task-style';
 import { foldColorDotsByDay } from '@/lib/logs';
+import { logsInScope, tasksForDay } from '@/lib/date-scope';
 import { cn } from '@/lib/utils';
-import { CalendarPlus } from 'lucide-react';
+import { CalendarPlus, Repeat } from 'lucide-react';
 import type { Task } from '@/types';
 
 /**
@@ -31,6 +33,7 @@ import type { Task } from '@/types';
 export function OverviewView() {
   const overviewDateKey = useAppStore((s) => s.overviewDateKey);
   const setOverviewDate = useAppStore((s) => s.setOverviewDate);
+  const setActiveTab = useAppStore((s) => s.setActiveTab);
   const logsRecord = useAppStore((s) => s.logs);
   const tasksRecord = useAppStore((s) => s.tasks);
   const openRatingSheet = useAppStore((s) => s.openRatingSheet);
@@ -53,8 +56,11 @@ export function OverviewView() {
 
   const daysWithDots = useMemo(
     () =>
-      foldColorDotsByDay(Object.values(logsRecord), (taskId) => colorOfTask(taskId)),
-    [logsRecord, colorOfTask],
+      foldColorDotsByDay(logsInScope(logsRecord, {
+        start: format(startOfWeek(startOfMonth(monthCursor), { weekStartsOn: 1 }), 'yyyy-MM-dd'),
+        end: format(endOfWeek(endOfMonth(monthCursor), { weekStartsOn: 1 }), 'yyyy-MM-dd'),
+      }), (taskId) => colorOfTask(taskId)),
+    [logsRecord, colorOfTask, monthCursor],
   );
 
   // Six-week grid covering the visible month.
@@ -76,18 +82,38 @@ export function OverviewView() {
   // tasks live on Today's timeline every day, not on every calendar day.
   const dayPlan = useMemo(() => {
     const key = format(selectedDate, 'yyyy-MM-dd');
-    return Object.values(tasksRecord)
-      .filter((t) => !t.archived && t.scheduledDateKey === key)
+    return tasksForDay(tasksRecord, logsRecord, key)
       .sort((a, b) =>
         `${a.scheduledStart ?? '99:99'}`.localeCompare(`${b.scheduledStart ?? '99:99'}`)
       );
-  }, [tasksRecord, selectedDate]);
+  }, [tasksRecord, logsRecord, selectedDate]);
 
   const trackedSeconds = dayLogs.reduce((acc, l) => acc + (l.actualDurationSeconds ?? 0), 0);
   const ratedCount = dayLogs.filter((l) => l.rating).length;
 
   return (
     <div className="px-3 pt-4" data-testid="overview-view">
+      <div className="mb-3 flex items-center justify-between">
+        <button
+          onClick={() => setActiveTab('week')}
+          className="inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground transition-colors hover:text-foreground"
+          data-testid="overview-back"
+        >
+          <ChevronLeft className="size-4" aria-hidden />
+          Back to my tasks
+        </button>
+        <button
+          onClick={() => { useAppStore.getState().setPlannerDate(todayKey()); setActiveTab('week'); }}
+          className="text-xs font-semibold text-muted-foreground transition-colors hover:text-foreground"
+        >
+          Today
+        </button>
+      </div>
+
+      <div className="mb-5">
+        <ChallengeTracker />
+      </div>
+
       {/* Month navigation */}
       <div className="flex items-center justify-between px-1">
         <button
@@ -170,27 +196,33 @@ export function OverviewView() {
         {/* Planned for this day — the plan-ahead list (tap a row to edit) */}
         <div className="mb-3" data-testid="day-plan">
           {dayPlan.length > 0 && (
-            <p className="mb-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Planned · {dayPlan.length === 1 ? '1 task' : `${dayPlan.length} tasks`}
-            </p>
-          )}
-          <ul className="flex flex-col gap-1.5">
-            {dayPlan.map((task) => (
-              <DayPlanRow key={task.id} task={task} />
-            ))}
-            <li>
-              <button
-                onClick={() =>
-                  openTaskForm(undefined, null, format(selectedDate, 'yyyy-MM-dd'))
-                }
-                data-testid="day-plan-add"
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+            <>
+              <p className="mb-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Planned · {dayPlan.length === 1 ? '1 task' : `${dayPlan.length} tasks`}
+              </p>
+              <div
+                className="max-h-[360px] overflow-y-auto overscroll-contain pr-1"
+                data-testid="day-plan-scroll"
               >
-                <CalendarPlus className="size-4" aria-hidden />
-                Add a task for this day
-              </button>
-            </li>
-          </ul>
+                <ul className="flex flex-col gap-1.5">
+                  {dayPlan.map((task) => (
+                    <DayPlanRow key={task.id} task={task} />
+                  ))}
+                </ul>
+              </div>
+            </>
+          )}
+          <button
+            onClick={() => openTaskForm(undefined, null, format(selectedDate, 'yyyy-MM-dd'))}
+            data-testid="day-plan-add"
+            className={cn(
+              'flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground',
+              dayPlan.length > 0 && 'mt-1.5',
+            )}
+          >
+            <CalendarPlus className="size-4" aria-hidden />
+            Add a task for this day
+          </button>
         </div>
 
         {dayLogs.length === 0 ? (
@@ -231,7 +263,15 @@ function DayPlanRow({ task }: { task: Task }) {
           <Icon className="size-3.5" aria-hidden />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-semibold">{task.title}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm font-semibold">{task.title}</span>
+            {task.habitId && (
+              <Repeat
+                className="size-3 shrink-0 text-muted-foreground"
+                aria-label="Repeating task"
+              />
+            )}
+          </span>
           <span className="block text-[11px] tabular-nums text-muted-foreground">
             {task.scheduledStart ?? 'Anytime'} ·{' '}
             {formatDuration(task.expectedDurationMinutes * 60)} planned

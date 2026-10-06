@@ -13,11 +13,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useAppStore, selectSortedActiveTasks } from '@/store/use-app-store';
+import { useAppStore } from '@/store/use-app-store';
+import { tasksForDay } from '@/lib/date-scope';
 import { dateKeyOf, formatDuration, friendlyDayLabel, parseTimeOfDay } from '@/lib/format';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import type { Task } from '@/types';
 
 type Mode = 'duration' | 'range';
 
@@ -38,18 +38,15 @@ type Mode = 'duration' | 'range';
 export function ManualTimeSheet() {
   const open = useAppStore((s) => s.manualTimeOpen);
   const preselectedId = useAppStore((s) => s.manualTimeTaskId);
-  const tasksRecord = useAppStore((s) => s.tasks);
-  const tasks = useMemo(() => selectSortedActiveTasks(tasksRecord), [tasksRecord]);
   const closeManualTime = useAppStore((s) => s.closeManualTime);
 
   return (
     <FullScreenModal open={open} onOpenChange={(o) => !o && closeManualTime()}>
-      <ModalContent data-testid="manual-time-sheet">
-        {open && tasks.length > 0 && (
+      <ModalContent variant="overlay" className="h-[min(44rem,calc(100dvh-2rem))]" data-testid="manual-time-sheet">
+        {open && (
           <ManualTimeFields
-            key={preselectedId ?? tasks[0].id}
-            tasks={tasks}
-            initialTaskId={preselectedId ?? tasks[0].id}
+            key={preselectedId ?? 'manual'}
+            initialTaskId={preselectedId}
             onCancel={closeManualTime}
           />
         )}
@@ -59,22 +56,31 @@ export function ManualTimeSheet() {
 }
 
 function ManualTimeFields({
-  tasks,
   initialTaskId,
   onCancel,
 }: {
-  tasks: Task[];
-  initialTaskId: string;
+  initialTaskId: string | null;
   onCancel: () => void;
 }) {
   const addManualLog = useAppStore((s) => s.addManualLog);
   const logsRecord = useAppStore((s) => s.logs);
+  const tasksRecord = useAppStore((s) => s.tasks);
+  const contextDate = useAppStore((s) => s.manualTimeDateKey);
+  const initialDate = contextDate && contextDate <= dateKeyOf(new Date()) ? contextDate : dateKeyOf(new Date());
+  const [date, setDate] = useState(initialDate);
+  const tasks = useMemo(() => {
+    const scoped = tasksForDay(tasksRecord, logsRecord, date);
+    const explicitTask = initialTaskId ? tasksRecord[initialTaskId] : undefined;
+    // A task explicitly opened from its actions remains loggable. The picker
+    // never broadens to the remaining history, and changing day clears it.
+    if (date === initialDate && explicitTask && !explicitTask.archived && !scoped.some((t) => t.id === explicitTask.id)) return [explicitTask, ...scoped];
+    return scoped;
+  }, [tasksRecord, logsRecord, date, initialDate, initialTaskId]);
 
-  const [taskId, setTaskId] = useState(initialTaskId);
+  const [taskId, setTaskId] = useState(initialTaskId ?? '');
   const [mode, setMode] = useState<Mode>('duration');
   const initial = tasks.find((t) => t.id === initialTaskId);
   const [durationMin, setDurationMin] = useState(String(initial?.expectedDurationMinutes ?? 30));
-  const [date, setDate] = useState(() => dateKeyOf(new Date()));
   const [startTime, setStartTime] = useState(initial?.scheduledStart ?? '09:00');
   const [endTime, setEndTime] = useState(
     addMinutes(initial?.scheduledStart ?? '09:00', initial?.expectedDurationMinutes ?? 60)
@@ -181,8 +187,8 @@ function ManualTimeFields({
       <div className="mt-4 flex flex-col gap-4">
         <div className="grid gap-1.5">
           <Label>Task</Label>
-          <Select value={taskId} onValueChange={pickTask}>
-            <SelectTrigger className="w-full" data-testid="manual-task-select">
+          <Select value={task?.id ?? ''} onValueChange={pickTask}>
+            <SelectTrigger className="w-full" disabled={!tasks.length} data-testid="manual-task-select">
               <SelectValue placeholder="Choose a task" />
             </SelectTrigger>
             <SelectContent>
@@ -193,15 +199,17 @@ function ManualTimeFields({
               ))}
             </SelectContent>
           </Select>
+          {!tasks.length && <p className="text-sm text-muted-foreground">No tasks for this day. Choose another date to log earlier work.</p>}
         </div>
 
         <div className="grid gap-1.5">
           <Label>Date</Label>
           <Input
+            id="manual-date"
             type="date"
             max={dateKeyOf(new Date())}
             value={date}
-            onChange={(e) => setDate(e.target.value)}
+            onChange={(e) => { if (e.target.value) { setDate(e.target.value); setTaskId(''); } }}
             className="w-44"
           />
         </div>
@@ -315,7 +323,7 @@ function ManualTimeFields({
           <Button variant="outline" className="flex-1 rounded-xl" onClick={onCancel}>
             Cancel
           </Button>
-          <Button className="flex-1 rounded-xl font-semibold" onClick={submit} data-testid="manual-submit">
+          <Button className="flex-1 rounded-xl font-semibold" disabled={!task} onClick={submit} data-testid="manual-submit">
             Log time
           </Button>
         </div>

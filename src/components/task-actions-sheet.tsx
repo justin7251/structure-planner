@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type ReactNode } from 'react';
-import { Archive, Check, ChevronDown, ChevronRight, ClockPlus, NotebookPen, Pencil, Play, SkipForward, Square, Trash2, X } from 'lucide-react';
+import { Archive, CalendarDays, CalendarPlus, Check, ChevronDown, ChevronRight, ClockPlus, Inbox, NotebookPen, Pencil, Play, SkipForward, Square, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   FullScreenModal,
@@ -10,7 +10,10 @@ import {
   ModalTitle,
 } from '@/components/ui/full-screen-modal';
 import { useAppStore, selectNotesForTask } from '@/store/use-app-store';
-import { formatDuration, friendlyDayLabel, planDayLabel, timeOfDay, todayKey } from '@/lib/format';
+import { TaskProgress } from '@/components/task-progress';
+import { logsInScope, weekScope } from '@/lib/date-scope';
+import { latestLogForDay } from '@/lib/logs';
+import { formatDuration, friendlyDayLabel, planDayLabel, timeOfDay, todayKey, tomorrowKey } from '@/lib/format';
 import { iconMeta, taskColorMeta, taskTextClass, colorWithAlpha } from '@/lib/task-style';
 import { cn } from '@/lib/utils';
 import type { Task } from '@/types';
@@ -34,12 +37,13 @@ export function TaskActionsSheet() {
   const task = useAppStore((s) => (s.actionsTaskId ? s.tasks[s.actionsTaskId] : undefined));
   const close = useAppStore((s) => s.closeTaskActions);
   const activeTimer = useAppStore((s) => s.activeTimer);
+  const dateKey = useAppStore((s) => s.actionsDateKey) ?? todayKey();
 
   return (
     <FullScreenModal open={open} onOpenChange={(o) => !o && close()}>
-      <ModalContent data-testid="task-actions-sheet">
+      <ModalContent variant="overlay" data-testid="task-actions-sheet">
         {open && task && (
-          <TaskActionsBody task={task} activeTimerTaskId={activeTimer?.taskId ?? null} />
+          <TaskActionsBody key={`${task.id}:${dateKey}`} task={task} dateKey={dateKey} activeTimerTaskId={activeTimer?.taskId ?? null} />
         )}
       </ModalContent>
     </FullScreenModal>
@@ -49,9 +53,11 @@ export function TaskActionsSheet() {
 function TaskActionsBody({
   task,
   activeTimerTaskId,
+  dateKey,
 }: {
   task: Task;
   activeTimerTaskId: string | null;
+  dateKey: string;
 }) {
   const close = useAppStore((s) => s.closeTaskActions);
   const logs = useAppStore((s) => s.logs);
@@ -63,7 +69,7 @@ function TaskActionsBody({
   const runningThis = activeTimerTaskId === task.id;
   const runningOther = activeTimerTaskId != null && !runningThis;
 
-  const latestToday = latestTodayLog(task.id, logs);
+  const latestToday = latestLogForDay(logs, task.id, dateKey);
   const doneToday = latestToday?.status === 'completed';
   const notDoneToday = latestToday?.status === 'abandoned' && latestToday.startedAt == null;
 
@@ -132,34 +138,67 @@ function TaskActionsBody({
         )}
       </div>
 
+      <TaskProgress task={task} />
+      <button onClick={() => { close(); useAppStore.getState().openTaskForm(task.id, null, null, true); }} className="mt-3 min-h-11 w-full rounded-xl border px-3 text-sm font-medium text-primary">{task.planningMode === 'thoughtful' ? 'Change my steps' : 'Make smaller steps'}</button>
+
       {/* 2 — Action tiles: the daily decisions, one tap away */}
       {runningThis ? (
         <button
           onClick={() => {
-            useAppStore.getState().stopTimer();
             close();
-            toast.success('Session captured', { description: 'How did it go? Rate it below.' });
+            useAppStore.getState().requestFinish(task.id);
           }}
           className="mt-2.5 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-red-600 text-[15px] font-bold text-white shadow-lg shadow-red-600/25 transition-transform active:scale-[0.99]"
           data-testid="actions-stop"
         >
           <Square className="size-4 fill-current" aria-hidden />
-          Stop & rate
+          Done
         </button>
+      ) : task.inboxed ? (
+        <div className="mt-2.5 grid grid-cols-3 gap-2">
+          <button
+            onClick={() => {
+              useAppStore.getState().scheduleInboxTask(task.id);
+              close();
+              toast.success('Scheduled for today');
+            }}
+            className="flex h-12 items-center justify-center gap-1.5 rounded-xl bg-primary text-[13px] font-bold text-primary-foreground shadow-lg shadow-primary/20 transition-transform active:scale-[0.99]"
+            data-testid="actions-plan-today"
+          >
+            <CalendarPlus className="size-4" aria-hidden />
+            Today
+          </button>
+          <button
+            onClick={() => {
+              useAppStore.getState().scheduleInboxTask(task.id, tomorrowKey());
+              close();
+              toast.success('Scheduled for tomorrow');
+            }}
+            className="flex h-12 items-center justify-center gap-1.5 rounded-xl border bg-card text-[13px] font-bold text-foreground transition-colors hover:bg-muted/60 active:scale-[0.99]"
+            data-testid="actions-plan-tomorrow"
+          >
+            <CalendarDays className="size-4" aria-hidden />
+            Tomorrow
+          </button>
+          <button
+            onClick={() => {
+              close();
+              useAppStore.getState().openTaskForm(task.id);
+            }}
+            className="flex h-12 items-center justify-center gap-1.5 rounded-xl border bg-card text-[13px] font-bold text-foreground transition-colors hover:bg-muted/60 active:scale-[0.99]"
+            data-testid="actions-plan-date"
+          >
+            <CalendarDays className="size-4" aria-hidden />
+            Choose day
+          </button>
+        </div>
       ) : (
         <div className="mt-2.5 grid grid-cols-3 gap-2">
           {/* Complete — untimed, honest (no invented duration), instantly done */}
           <button
             onClick={() => {
-              const ok = useAppStore.getState().markCompleteToday(task.id);
-              if (!ok) {
-                toast('Already completed today');
-                return;
-              }
               close();
-              toast.success('Marked done', {
-                description: 'Untimed — rate it later from History if you like.',
-              });
+              useAppStore.getState().requestFinish(task.id);
             }}
             disabled={doneToday}
             className={cn(
@@ -171,7 +210,7 @@ function TaskActionsBody({
             data-testid="actions-complete"
           >
             <Check className="size-4" strokeWidth={3} aria-hidden />
-            {doneToday && latestToday?.completedAt ? timeOfDay(latestToday.completedAt) : 'Complete'}
+            {doneToday && latestToday?.completedAt ? timeOfDay(latestToday.completedAt) : 'Done'}
           </button>
           <button
             onClick={() => {
@@ -240,7 +279,7 @@ function TaskActionsBody({
               testid="actions-note"
               onClick={() => {
                 close();
-                useAppStore.getState().openNoteTaker(task.id);
+                useAppStore.getState().openNoteTaker(task.id, dateKey);
               }}
             />
             <SheetRow
@@ -249,7 +288,7 @@ function TaskActionsBody({
               testid="actions-manual"
               onClick={() => {
                 close();
-                useAppStore.getState().openManualTime(task.id);
+                useAppStore.getState().openManualTime(task.id, dateKey);
               }}
             />
             <SheetRow
@@ -267,6 +306,23 @@ function TaskActionsBody({
                 close();
               }}
             />
+            {!task.inboxed && !task.habitId && !task.challengeId && !doneToday && (
+              <SheetRow
+                icon={Inbox}
+              label="Save for later"
+                testid="actions-inbox"
+                disabled={runningThis}
+                onClick={() => {
+                  useAppStore.getState().updateTask(task.id, {
+                    inboxed: true,
+                    scheduledDateKey: null,
+                    scheduledStart: null,
+                  });
+                  close();
+                  toast.success('Saved for later');
+                }}
+              />
+            )}
             <div className="h-px bg-border" aria-hidden />
             <SheetRow
               icon={Archive}
@@ -295,20 +351,13 @@ function TaskActionsBody({
             />
           </div>
 
-          <TaskNotes taskId={task.id} />
-          <RecentNote taskId={task.id} />
+          <TaskNotes taskId={task.id} dateKey={dateKey} />
+          <RecentNote taskId={task.id} dateKey={dateKey} />
           <div className="h-3" aria-hidden />
         </div>
       </div>
     </div>
   );
-}
-
-function latestTodayLog(taskId: string, logs: ReturnType<typeof useAppStore.getState>['logs']) {
-  const key = todayKey();
-  return Object.values(logs)
-    .filter((l) => l.taskId === taskId && l.dateKey === key)
-    .sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0];
 }
 
 function StatusChip({ tone, children }: { tone: 'primary' | 'success' | 'muted'; children: ReactNode }) {
@@ -369,15 +418,15 @@ function SheetRow({
 }
 
 /** Notes captured about this task via the Note Taker, newest first. */
-function TaskNotes({ taskId }: { taskId: string }) {
+function TaskNotes({ taskId, dateKey }: { taskId: string; dateKey: string }) {
   const notesRecord = useAppStore((s) => s.notes);
-  const linked = selectNotesForTask(notesRecord, taskId).slice(0, 5);
+  const linked = selectNotesForTask(notesRecord, taskId, dateKey).slice(0, 5);
 
   if (linked.length === 0) return null;
 
   return (
     <div className="mt-2 rounded-xl bg-muted/60 px-3 py-2" data-testid="task-notes">
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Notes about this task</p>
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Notes · {friendlyDayLabel(dateKey)}</p>
       <ul className="mt-1 space-y-1.5">
         {linked.map((note) => (
           <li key={note.id} className="flex items-start justify-between gap-2">
@@ -400,9 +449,9 @@ function TaskNotes({ taskId }: { taskId: string }) {
 }
 
 /** Last 3 timed sessions for this task, for a bit of context at decision time. */
-function RecentNote({ taskId }: { taskId: string }) {
+function RecentNote({ taskId, dateKey }: { taskId: string; dateKey: string }) {
   const logs = useAppStore((s) => s.logs);
-  const recent = Object.values(logs)
+  const recent = logsInScope(logs, weekScope(dateKey))
     .filter((l) => l.taskId === taskId && l.actualDurationSeconds != null)
     .sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))
     .slice(0, 3);
@@ -411,7 +460,7 @@ function RecentNote({ taskId }: { taskId: string }) {
 
   return (
     <div className="mt-2 rounded-xl bg-muted/60 px-3 py-2">
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Recent sessions</p>
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Sessions this week</p>
       <ul className="mt-1 space-y-0.5">
         {recent.map((log) => (
           <li key={log.id} className="flex items-center justify-between text-xs text-muted-foreground">

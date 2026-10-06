@@ -2,16 +2,20 @@
 
 import { useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Square, SkipForward } from 'lucide-react';
+import { Pause, Play, Square, SkipForward } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '@/store/use-app-store';
 import { useTicker } from '@/hooks/use-ticker';
-import { elapsedMs, elapsedSeconds } from '@/lib/timer/engine';
+import { elapsedSeconds, isPausedLog, logElapsedSeconds } from '@/lib/timer/engine';
 import { ratioFor } from '@/lib/rating/suggestRating';
 import { notifications } from '@/lib/notifications';
 import { formatClock, formatDuration } from '@/lib/format';
 import { iconMeta, taskColorMeta } from '@/lib/task-style';
 import { cn } from '@/lib/utils';
+import { TaskProgress } from '@/components/task-progress';
+
+const TIMER_CHECK_IN_SECONDS = 30 * 60;
+const TIMER_CHECK_IN_STORAGE_KEY = 'structure-planner-last-timer-check-in';
 
 /**
  * §4.2 — Persistent active-timer card. Elapsed time is recomputed fresh
@@ -22,18 +26,23 @@ import { cn } from '@/lib/utils';
 export function ActiveTimerCard() {
   const activeTimer = useAppStore((s) => s.activeTimer);
   const task = useAppStore((s) => (s.activeTimer ? s.tasks[s.activeTimer.taskId] : undefined));
-  const stopTimer = useAppStore((s) => s.stopTimer);
-  const abandonRunning = useAppStore((s) => s.abandonRunning);
-  const notificationsEnabled = useAppStore((s) => s.profile.settings.notificationsEnabled);
+  const activeLog = useAppStore((s) => (s.activeTimer ? s.logs[s.activeTimer.logId] : undefined));
+  const requestFinish = useAppStore((s) => s.requestFinish);
+  const pauseTimer = useAppStore((s) => s.pauseTimer);
+  const resumeTimer = useAppStore((s) => s.resumeTimer);
+  const continueLater = useAppStore((s) => s.continueLater);
+  const notificationsEnabled = useAppStore((s) => s.profile.settings.notificationsEnabled && s.profile.settings.notificationPreferences?.overtime !== false);
   const badThreshold = useAppStore((s) => s.profile.settings.defaultRatingThresholds.badThreshold);
 
-  // Recompute for display; never used as a time source.
-  const tick = useTicker(!!activeTimer);
+  const paused = activeLog ? isPausedLog(activeLog) : false;
+  // Recompute for display; never used as a time source. No ticking while paused.
+  const tick = useTicker(!!activeTimer && !paused);
 
   // One-shot notifications when crossing expected / threshold (if enabled).
   // Flags live in refs and are read/written ONLY inside effects — never
   // during render. Reset when the timer changes identity.
   const notifiedRef = useRef({ expected: false, lazy: false });
+  const checkedInLogRef = useRef<string | null>(null);
   const timerId = activeTimer?.logId;
   useEffect(() => {
     notifiedRef.current = { expected: false, lazy: false };
@@ -41,7 +50,24 @@ export function ActiveTimerCard() {
 
   useEffect(() => {
     if (!activeTimer || !task || !notificationsEnabled) return;
-    const ratio = ratioFor(elapsedSeconds(activeTimer.startedAt), task.expectedDurationMinutes);
+    const spent = activeLog ? logElapsedSeconds(activeLog) : elapsedSeconds(activeTimer.startedAt);
+    if (!paused && spent >= TIMER_CHECK_IN_SECONDS && checkedInLogRef.current !== activeTimer.logId) {
+      const logId = activeTimer.logId;
+      checkedInLogRef.current = logId;
+      let alreadySent = false;
+      try {
+        alreadySent = localStorage.getItem(TIMER_CHECK_IN_STORAGE_KEY) === logId;
+        if (!alreadySent) localStorage.setItem(TIMER_CHECK_IN_STORAGE_KEY, logId);
+      } catch { /* Keep the in-memory guard when storage is unavailable. */ }
+      if (!alreadySent) {
+        notifications.notify(
+          'Are you still working?',
+          `“${task.title}” has been running for at least 30 minutes. Pause the timer if you're taking a break.`,
+          { tag: `timer-check-in-${logId}` },
+        );
+      }
+    }
+    const ratio = ratioFor(spent, task.expectedDurationMinutes);
     if (ratio == null) return;
     // Copy rules: say WHY it fired, keep it short, offer the next action.
     // `tag` keeps one live alert per timer — the way-over alert replaces
@@ -58,16 +84,16 @@ export function ActiveTimerCard() {
       notifiedRef.current.lazy = true;
       notifications.notify(
         `${task.title}: ${badThreshold}× over plan`,
-        `${formatDuration(elapsedSeconds(activeTimer.startedAt))} spent, ${formatDuration(task.expectedDurationMinutes * 60)} planned. Time to wrap up.`,
+        `${formatDuration(spent)} spent, ${formatDuration(task.expectedDurationMinutes * 60)} planned. Time to wrap up.`,
         { tag: `timer-${activeTimer.logId}` },
       );
     }
-  }, [tick, activeTimer, task, notificationsEnabled, badThreshold]);
+  }, [tick, activeTimer, activeLog, task, notificationsEnabled, badThreshold, paused]);
 
   if (!activeTimer || !task) return null;
 
-  const elapsed = elapsedMs(activeTimer.startedAt);
-  const elapsedSec = Math.floor(elapsed / 1000);
+  const elapsedSec = activeLog ? logElapsedSeconds(activeLog) : elapsedSeconds(activeTimer.startedAt);
+  const elapsed = elapsedSec * 1000;
   const expectedSec = task.expectedDurationMinutes * 60;
   const ratio = ratioFor(elapsedSec, task.expectedDurationMinutes);
 
@@ -84,7 +110,7 @@ export function ActiveTimerCard() {
         animate={{ y: 0, opacity: 1 }}
         exit={{ y: 96, opacity: 0 }}
         transition={{ type: 'spring', stiffness: 380, damping: 34 }}
-        className="fixed inset-x-0 bottom-[calc(76px+max(env(safe-area-inset-bottom),0.5rem))] z-30 mx-auto w-full max-w-md px-3 md:max-w-[64rem]"
+        className="pointer-events-auto order-2 mx-auto max-h-[55dvh] w-full max-w-md overflow-y-auto px-3 pb-3"
         data-testid="active-timer-card"
       >
         <div
@@ -95,7 +121,7 @@ export function ActiveTimerCard() {
             zone === 'wayover' && 'border-rose-500/40'
           )}
           role="timer"
-          aria-label={`Timer running for ${task.title}`}
+          aria-label={`Timer ${paused ? 'paused' : 'running'} for ${task.title}`}
         >
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
@@ -114,9 +140,9 @@ export function ActiveTimerCard() {
               </div>
               <p className="mt-0.5 pl-4 text-xs text-muted-foreground">
                 planned {formatDuration(expectedSec)}
-                {ratio != null && (
-                  <span className="ml-1.5">
-                    · {ratio.toFixed(2)}× plan
+                {paused && (
+                  <span className="ml-1.5 font-medium text-amber-600 dark:text-amber-400">
+                    · paused
                   </span>
                 )}
               </p>
@@ -148,11 +174,11 @@ export function ActiveTimerCard() {
             />
           </div>
 
+          <TaskProgress task={task} compact />
           <div className="mt-3 flex gap-2">
             <button
               onClick={() => {
-                stopTimer();
-                toast.success('Session captured', { description: 'How did it go? Rate it below.' });
+                requestFinish(task.id);
               }}
               data-testid="stop-timer"
               className="inline-flex h-10 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary text-sm font-semibold text-primary-foreground transition-transform active:scale-[0.98]"
@@ -161,15 +187,29 @@ export function ActiveTimerCard() {
               Done
             </button>
             <button
+              onClick={paused ? resumeTimer : pauseTimer}
+              data-testid={paused ? 'resume-timer' : 'pause-timer'}
+              aria-label={paused ? 'Resume timer' : 'Pause timer'}
+              className="inline-flex h-10 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border bg-background text-sm font-medium text-foreground transition-colors hover:bg-muted active:scale-[0.98]"
+            >
+              {paused ? (
+                <Play className="size-4 fill-current" aria-hidden />
+              ) : (
+                <Pause className="size-4 fill-current" aria-hidden />
+              )}
+              {paused ? 'Continue' : 'Pause'}
+            </button>
+            <button
               onClick={() => {
-                abandonRunning();
-                toast('Timer abandoned', { description: 'Rate the attempt honestly — that is the point.' });
+                continueLater();
+                toast('Time saved. Continue whenever you are ready.');
               }}
               data-testid="abandon-timer"
-              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-3.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground active:scale-[0.98]"
+              aria-label="Continue later"
+              title="Continue later"
+              className="inline-flex min-h-10 shrink-0 items-center justify-center gap-1 rounded-xl border border-border bg-background px-2 text-xs text-muted-foreground transition-colors hover:text-foreground active:scale-[0.98]"
             >
-              <SkipForward className="size-4" aria-hidden />
-              Abandon
+              <SkipForward className="size-4" aria-hidden />Later
             </button>
           </div>
         </div>

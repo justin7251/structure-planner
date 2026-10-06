@@ -52,7 +52,11 @@ export function buildSeed(): { profile: Profile; tasks: Task[]; logs: Log[]; not
     displayName: 'Alex',
     email: null,
     createdAt: new Date(now.getTime() - 21 * 86_400_000).toISOString(),
-    settings: { defaultRatingThresholds: thresholds, notificationsEnabled: false },
+    settings: {
+      defaultRatingThresholds: thresholds,
+      notificationsEnabled: false,
+      dailyGoalMinutes: null,
+    },
   };
 
   const tasks: Task[] = SEED_TASKS.map((spec, i) => ({

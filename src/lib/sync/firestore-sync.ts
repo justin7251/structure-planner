@@ -52,9 +52,13 @@ import {
 } from 'firebase/firestore';
 import { toast } from 'sonner';
 import { isFirebaseConfigured, getFirebaseDb } from '@/lib/firebase/config';
+import { dateKeyOf } from '@/lib/format';
+import { normalizeAvailability, normalizeSteps } from '@/lib/planning';
+import { normalizeReminderPreferences } from '@/lib/notifications/planned-reminders';
+import { CHALLENGE_LENGTH_DAYS, DEFAULT_CHALLENGE_TITLE } from '@/lib/challenge';
 import { pendingDeleteKey, useAppStore, type DeleteKind } from '@/store/use-app-store';
 import { useAuthStore } from '@/store/use-auth-store';
-import type { Log, Note, Profile, Task } from '@/types';
+import type { Challenge, Habit, Log, Note, Profile, Task, TaskColor } from '@/types';
 
 let applyingRemote = false;
 let running = false;
@@ -84,12 +88,27 @@ let lastPullAt = 0;
 type ClockMap = Record<string, string>;
 const PUSH_BATCH = 450; // Firestore writeBatch caps at 500 ops — stay under
 const PULL_SKEW_MARGIN_MS = 5 * 60 * 1000;
-let pushedClocks: { tasks: ClockMap; logs: ClockMap; notes: ClockMap } = {
+let pushedClocks: {
+  tasks: ClockMap;
+  logs: ClockMap;
+  notes: ClockMap;
+  challenges: ClockMap;
+  habits: ClockMap;
+} = {
   tasks: {},
   logs: {},
   notes: {},
+  challenges: {},
+  habits: {},
 };
-let pullMarks: { tasks?: string; logs?: string; notes?: string; deletions?: string } = {};
+let pullMarks: {
+  tasks?: string;
+  logs?: string;
+  notes?: string;
+  challenges?: string;
+  habits?: string;
+  deletions?: string;
+} = {};
 
 // Deletion bookkeeping (tombstones — see header comment):
 // `deletionClocks` — tombstones this session has CONFIRMED with the cloud
@@ -102,6 +121,8 @@ let remoteDeleted: Record<DeleteKind, Set<string>> = {
   tasks: new Set(),
   logs: new Set(),
   notes: new Set(),
+  challenges: new Set(),
+  habits: new Set(),
 };
 const DELETION_DOC_ID = (kind: DeleteKind, id: string): string => `${kind}_${id}`;
 
@@ -131,9 +152,19 @@ function taskToDoc(t: Task): DocumentData {
     title: t.title,
     category: t.category ?? null,
     detail: t.detail ?? null,
+    planningMode: t.planningMode ?? 'quick',
+    priority: t.priority ?? null,
+    outcome: t.outcome ?? null,
+    steps: normalizeSteps(t.steps),
+    actualOutcome: t.actualOutcome ?? null,
+    outcomeStatus: t.outcomeStatus ?? null,
     expectedDurationMinutes: t.expectedDurationMinutes,
     scheduledStart: t.scheduledStart ?? null,
     scheduledDateKey: t.scheduledDateKey ?? null,
+    inboxed: t.inboxed ?? false,
+    habitId: t.habitId ?? null,
+    challengeId: t.challengeId ?? null,
+    challengeThingIndex: t.challengeThingIndex ?? null,
     color: t.color,
     icon: t.icon,
     createdAt: t.createdAt,
@@ -147,11 +178,22 @@ function taskFromDoc(id: string, data: DocumentData): Task | null {
   return {
     id,
     title: data.title,
+    planningMode: data.planningMode === 'thoughtful' ? 'thoughtful' : 'quick',
+    priority: data.priority === 'mit' || data.priority === 'lit' ? data.priority : null,
+    outcome: typeof data.outcome === 'string' ? data.outcome : null,
+    steps: normalizeSteps(data.steps),
+    actualOutcome: typeof data.actualOutcome === 'string' ? data.actualOutcome : null,
+    outcomeStatus: ['achieved', 'partial', 'changed'].includes(data.outcomeStatus) ? data.outcomeStatus : null,
     category: data.category ?? null,
     detail: typeof data.detail === 'string' && data.detail.trim() ? data.detail.trim() : null,
     expectedDurationMinutes: Number(data.expectedDurationMinutes) || 15,
     scheduledStart: data.scheduledStart ?? null,
     scheduledDateKey: typeof data.scheduledDateKey === 'string' && data.scheduledDateKey ? data.scheduledDateKey : null,
+    inboxed: Boolean(data.inboxed),
+    habitId: typeof data.habitId === 'string' && data.habitId ? data.habitId : null,
+    challengeId: typeof data.challengeId === 'string' && data.challengeId ? data.challengeId : null,
+    challengeThingIndex:
+      typeof data.challengeThingIndex === 'number' ? data.challengeThingIndex : null,
     color: data.color ?? 'slate',
     icon: data.icon ?? 'circle',
     createdAt: data.createdAt ?? new Date().toISOString(),
@@ -165,10 +207,14 @@ function logToDoc(l: Log): DocumentData {
     id: l.id,
     taskId: l.taskId,
     taskTitle: l.taskTitle,
+    expectedOutcome: l.expectedOutcome ?? null,
+    actualOutcome: l.actualOutcome ?? null,
+    outcomeStatus: l.outcomeStatus ?? null,
     expectedMinutes: l.expectedMinutes,
     startedAt: l.startedAt ?? null,
     completedAt: l.completedAt ?? null,
     actualDurationSeconds: l.actualDurationSeconds ?? null,
+    segments: l.segments ?? null,
     rating: l.rating ?? null,
     ratingSource: l.ratingSource ?? null,
     suggestedRating: l.suggestedRating ?? null,
@@ -181,14 +227,31 @@ function logToDoc(l: Log): DocumentData {
 
 function logFromDoc(id: string, data: DocumentData): Log | null {
   if (!data || typeof data.taskId !== 'string') return null;
+  const rawSegments = data.segments;
+  const segments: Log['segments'] = Array.isArray(rawSegments)
+    ? rawSegments
+        .filter((s: unknown): s is { startedAt: string; endedAt: string | null } => {
+          if (!s || typeof s !== 'object') return false;
+          const seg = s as { startedAt?: unknown; endedAt?: unknown };
+          return (
+            typeof seg.startedAt === 'string' &&
+            (seg.endedAt === null || typeof seg.endedAt === 'string')
+          );
+        })
+        .map((s) => ({ startedAt: s.startedAt, endedAt: s.endedAt ?? null }))
+    : undefined;
   return {
     id,
     taskId: data.taskId,
     taskTitle: data.taskTitle ?? '',
+    expectedOutcome: typeof data.expectedOutcome === 'string' ? data.expectedOutcome : null,
+    actualOutcome: typeof data.actualOutcome === 'string' ? data.actualOutcome : null,
+    outcomeStatus: ['achieved', 'partial', 'changed'].includes(data.outcomeStatus) ? data.outcomeStatus : null,
     expectedMinutes: Number(data.expectedMinutes) || 0,
     startedAt: data.startedAt ?? null,
     completedAt: data.completedAt ?? null,
     actualDurationSeconds: data.actualDurationSeconds ?? null,
+    segments,
     rating: data.rating ?? null,
     ratingSource: data.ratingSource ?? null,
     suggestedRating: data.suggestedRating ?? null,
@@ -226,6 +289,129 @@ function noteFromDoc(id: string, data: DocumentData): Note | null {
   };
 }
 
+function challengeToDoc(c: Challenge): DocumentData {
+  return {
+    id: c.id,
+    title: c.title,
+    goal: c.goal,
+    things: c.things,
+    startDateKey: c.startDateKey,
+    lengthDays: c.lengthDays,
+    days: c.days,
+    createdAt: c.createdAt,
+    archived: c.archived,
+    tasksGenerated: Boolean(c.tasksGenerated),
+    updatedAt: c.updatedAt ?? c.createdAt,
+  };
+}
+
+function challengeFromDoc(id: string, data: DocumentData): Challenge | null {
+  if (!data || typeof data.goal !== 'string') return null;
+  const rawThings = Array.isArray(data.things) ? data.things : [];
+  const things = [0, 1, 2].map((i) =>
+    typeof rawThings[i] === 'string' ? (rawThings[i] as string) : '',
+  ) as [string, string, string];
+  const days: Record<string, boolean[]> = {};
+  if (data.days && typeof data.days === 'object') {
+    for (const [key, value] of Object.entries(data.days as Record<string, unknown>)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || !Array.isArray(value)) continue;
+      const arr = [0, 1, 2].map((i) => Boolean(value[i]));
+      if (arr.some(Boolean)) days[key] = arr;
+    }
+  }
+  return {
+    id,
+    title: typeof data.title === 'string' && data.title.trim() ? data.title : DEFAULT_CHALLENGE_TITLE,
+    goal: data.goal,
+    things,
+    startDateKey:
+      typeof data.startDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.startDateKey)
+        ? data.startDateKey
+        : dateKeyOf(new Date()),
+    lengthDays: Number(data.lengthDays) || CHALLENGE_LENGTH_DAYS,
+    days,
+    createdAt: data.createdAt ?? new Date().toISOString(),
+    updatedAt: data.updatedAt ?? data.createdAt ?? null,
+    archived: Boolean(data.archived),
+    tasksGenerated: Boolean(data.tasksGenerated),
+  };
+}
+
+const HABIT_COLORS = new Set<TaskColor>([
+  'coral',
+  'orange',
+  'yellow',
+  'green',
+  'teal',
+  'blue',
+  'purple',
+  'pink',
+  'slate',
+]);
+
+function habitToDoc(h: Habit): DocumentData {
+  return {
+    id: h.id,
+    title: h.title,
+    planningMode: h.planningMode ?? 'quick',
+    priority: h.priority ?? null,
+    outcome: h.outcome ?? null,
+    steps: normalizeSteps(h.steps),
+    category: h.category,
+    detail: h.detail,
+    expectedDurationMinutes: h.expectedDurationMinutes,
+    scheduledStart: h.scheduledStart,
+    color: h.color,
+    icon: h.icon,
+    daysOfWeek: h.daysOfWeek,
+    startDateKey: h.startDateKey,
+    skippedDates: h.skippedDates,
+    active: h.active,
+    createdAt: h.createdAt,
+    updatedAt: h.updatedAt ?? h.createdAt,
+  };
+}
+
+function habitFromDoc(id: string, data: DocumentData): Habit | null {
+  if (!data || typeof data.title !== 'string' || !data.title.trim()) return null;
+  const rawDays = Array.isArray(data.daysOfWeek) ? data.daysOfWeek : [];
+  const days = [
+    ...new Set(
+      rawDays
+        .map((day: unknown) => Number(day))
+        .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6),
+    ),
+  ].sort((a, b) => a - b);
+  return {
+    id,
+    title: data.title,
+    category: typeof data.category === 'string' ? data.category : null,
+    detail: typeof data.detail === 'string' ? data.detail : null,
+    planningMode: data.planningMode === 'thoughtful' ? 'thoughtful' : 'quick',
+    priority: data.priority === 'mit' || data.priority === 'lit' ? data.priority : null,
+    outcome: typeof data.outcome === 'string' ? data.outcome : null,
+    steps: normalizeSteps(data.steps),
+    expectedDurationMinutes: Number(data.expectedDurationMinutes) || 30,
+    scheduledStart: typeof data.scheduledStart === 'string' ? data.scheduledStart : null,
+    color: HABIT_COLORS.has(data.color as TaskColor) ? (data.color as TaskColor) : 'coral',
+    icon: typeof data.icon === 'string' ? data.icon : 'alarm',
+    daysOfWeek: days,
+    startDateKey:
+      typeof data.startDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.startDateKey)
+        ? data.startDateKey
+        : dateKeyOf(new Date()),
+    skippedDates: Array.isArray(data.skippedDates)
+      ? data.skippedDates.filter(
+          (day: unknown): day is string =>
+            typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day),
+        )
+      : [],
+    active: data.active !== false,
+    createdAt: data.createdAt ?? new Date().toISOString(),
+    updatedAt: data.updatedAt ?? data.createdAt ?? null,
+  };
+}
+
 function profileToDoc(p: Profile): DocumentData {
   return {
     uid: p.uid,
@@ -235,6 +421,9 @@ function profileToDoc(p: Profile): DocumentData {
     settings: {
       defaultRatingThresholds: { badThreshold: p.settings.defaultRatingThresholds.badThreshold },
       notificationsEnabled: p.settings.notificationsEnabled,
+      notificationPreferences: p.settings.notificationPreferences ?? {},
+      dailyGoalMinutes: p.settings.dailyGoalMinutes ?? null,
+      dailyAvailability: p.settings.dailyAvailability ?? {},
     },
     updatedAt: p.updatedAt ?? p.createdAt,
   };
@@ -253,6 +442,12 @@ function logClock(l: Log): string {
 }
 function noteClock(n: Note): string {
   return n.updatedAt ?? n.createdAt;
+}
+function challengeClock(c: Challenge): string {
+  return c.updatedAt ?? c.createdAt;
+}
+function habitClock(h: Habit): string {
+  return h.updatedAt ?? h.createdAt;
 }
 
 // ── remote appliers (shared by onSnapshot listeners, the visibility
@@ -340,6 +535,66 @@ function applyRemoteNotes(docs: Array<{ id: string; data: DocumentData }>): numb
   }
 }
 
+function applyRemoteChallenges(docs: Array<{ id: string; data: DocumentData }>): number {
+  applyingRemote = true;
+  const pending = useAppStore.getState().pendingDeletes;
+  let applied = 0;
+  try {
+    useAppStore.setState((s) => {
+      let challenges = s.challenges;
+      let changed = false;
+      for (const { id, data } of docs) {
+        if (remoteDeleted.challenges.has(id) || pending[pendingDeleteKey('challenges', id)]) continue;
+        const remote = challengeFromDoc(id, data);
+        const local = challenges[id];
+        if (remote && (!local || newerRemote(remote.updatedAt, local.updatedAt))) {
+          if (!changed) challenges = { ...challenges };
+          challenges[id] = remote;
+          changed = true;
+          applied += 1;
+        }
+      }
+      return changed ? { challenges } : {};
+    });
+  } finally {
+    applyingRemote = false;
+  }
+  // A challenge that synced without its generated tasks (created before the
+  // tasks existed, or on another device) needs its window materialized.
+  if (applied > 0) useAppStore.getState().materializeChallengeTasks();
+  return applied;
+}
+
+function applyRemoteHabits(docs: Array<{ id: string; data: DocumentData }>): number {
+  applyingRemote = true;
+  const pending = useAppStore.getState().pendingDeletes;
+  let applied = 0;
+  try {
+    useAppStore.setState((s) => {
+      let habits = s.habits;
+      let changed = false;
+      for (const { id, data } of docs) {
+        if (remoteDeleted.habits.has(id) || pending[pendingDeleteKey('habits', id)]) continue;
+        const remote = habitFromDoc(id, data);
+        const local = habits[id];
+        if (remote && (!local || newerRemote(remote.updatedAt, local.updatedAt))) {
+          if (!changed) habits = { ...habits };
+          habits[id] = remote;
+          changed = true;
+          applied += 1;
+        }
+      }
+      return changed ? { habits } : {};
+    });
+  } finally {
+    applyingRemote = false;
+  }
+  // A newly synced habit needs its occurrence window materialized. Run this
+  // AFTER clearing applyingRemote so the store subscriber pushes the new tasks.
+  if (applied > 0) useAppStore.getState().materializeHabits();
+  return applied;
+}
+
 /**
  * Apply tombstones received from the cloud (`deletions` subcollection):
  * drop the local copies so another device's delete propagates here, and
@@ -395,6 +650,60 @@ function applyRemoteDeletions(
         }
         return changed ? { logs } : {};
       }
+      if (kind === 'challenges') {
+        let challenges = s.challenges;
+        let changed = false;
+        for (const { id, deletedAt } of entries) {
+          remoteDeleted.challenges.add(id);
+          const local = challenges[id];
+          if (!local) continue;
+          if ((local.updatedAt ?? local.createdAt) > deletedAt) {
+            remoteDeleted.challenges.delete(id);
+            continue;
+          }
+          if (!changed) {
+            challenges = { ...challenges };
+            changed = true;
+          }
+          delete challenges[id];
+          removed += 1;
+        }
+        return changed ? { challenges } : {};
+      }
+      if (kind === 'habits') {
+        let habits = s.habits;
+        let tasks = s.tasks;
+        let changed = false;
+        let tasksChanged = false;
+        for (const { id, deletedAt } of entries) {
+          remoteDeleted.habits.add(id);
+          const local = habits[id];
+          if (!local) continue;
+          if ((local.updatedAt ?? local.createdAt) > deletedAt) {
+            remoteDeleted.habits.delete(id);
+            continue;
+          }
+          if (!changed) {
+            habits = { ...habits };
+            changed = true;
+          }
+          delete habits[id];
+          // Orphaned occurrences become ordinary one-off tasks.
+          for (const [taskId, task] of Object.entries(tasks)) {
+            if (task.habitId !== id) continue;
+            if (!tasksChanged) {
+              tasks = { ...s.tasks };
+              tasksChanged = true;
+            }
+            tasks[taskId] = { ...task, habitId: null, updatedAt: new Date().toISOString() };
+          }
+          removed += 1;
+        }
+        return {
+          ...(changed ? { habits } : {}),
+          ...(tasksChanged ? { tasks } : {}),
+        };
+      }
       let notes = s.notes;
       let changed = false;
       for (const { id, deletedAt } of entries) {
@@ -426,10 +735,19 @@ function applyDeletionDocs(docs: Array<{ id: string; data: DocumentData }>): num
     tasks: [],
     logs: [],
     notes: [],
+    challenges: [],
+    habits: [],
   };
   for (const { data } of docs) {
     const kind = data.kind;
-    if ((kind === 'tasks' || kind === 'logs' || kind === 'notes') && typeof data.id === 'string') {
+    if (
+      (kind === 'tasks' ||
+        kind === 'logs' ||
+        kind === 'notes' ||
+        kind === 'challenges' ||
+        kind === 'habits') &&
+      typeof data.id === 'string'
+    ) {
       byKind[kind].push({
         id: data.id,
         deletedAt: typeof data.deletedAt === 'string' ? data.deletedAt : '',
@@ -437,7 +755,7 @@ function applyDeletionDocs(docs: Array<{ id: string; data: DocumentData }>): num
     }
   }
   let removed = 0;
-  for (const kind of ['tasks', 'logs', 'notes'] as const) {
+  for (const kind of ['tasks', 'logs', 'notes', 'challenges', 'habits'] as const) {
     if (byKind[kind].length > 0) removed += applyRemoteDeletions(kind, byKind[kind]);
   }
   return removed;
@@ -478,6 +796,30 @@ function dropLocalDocs(kind: DeleteKind, ids: string[], db: Firestore, uid: stri
         }
         return changed ? { logs } : {};
       }
+      if (kind === 'challenges') {
+        const challenges = { ...s.challenges };
+        let changed = false;
+        for (const id of ids) {
+          if (challenges[id] !== undefined) {
+            delete challenges[id];
+            delete pushedClocks.challenges[id];
+            changed = true;
+          }
+        }
+        return changed ? { challenges } : {};
+      }
+      if (kind === 'habits') {
+        const habits = { ...s.habits };
+        let changed = false;
+        for (const id of ids) {
+          if (habits[id] !== undefined) {
+            delete habits[id];
+            delete pushedClocks.habits[id];
+            changed = true;
+          }
+        }
+        return changed ? { habits } : {};
+      }
       const notes = { ...s.notes };
       let changed = false;
       for (const id of ids) {
@@ -515,7 +857,15 @@ function handleExternalDeletions(kind: DeleteKind, ids: string[], db: Firestore,
   const state = useAppStore.getState();
   const pending = state.pendingDeletes;
   const docs =
-    kind === 'tasks' ? state.tasks : kind === 'logs' ? state.logs : state.notes;
+    kind === 'tasks'
+      ? state.tasks
+      : kind === 'logs'
+        ? state.logs
+        : kind === 'notes'
+          ? state.notes
+          : kind === 'challenges'
+            ? state.challenges
+            : state.habits;
   // Our own in-app deletes also surface as `removed` changes — they are
   // already handled via pendingDeletes, skip them here.
   const fresh = ids.filter((id) => docs[id] && !pending[pendingDeleteKey(kind, id)]);
@@ -571,21 +921,40 @@ function reconcileLocalOnly(
         ? Object.values(st.logs).filter(
             (l) => !remoteIds.has(l.id) && !known.has(l.id) && !pending[pendingDeleteKey('logs', l.id)],
           )
-        : Object.values(st.notes).filter(
-            (n) => !remoteIds.has(n.id) && !known.has(n.id) && !pending[pendingDeleteKey('notes', n.id)],
-          );
+        : kind === 'notes'
+          ? Object.values(st.notes).filter(
+              (n) =>
+                !remoteIds.has(n.id) && !known.has(n.id) && !pending[pendingDeleteKey('notes', n.id)],
+            )
+          : kind === 'challenges'
+            ? Object.values(st.challenges).filter(
+                (c) =>
+                  !remoteIds.has(c.id) &&
+                  !known.has(c.id) &&
+                  !pending[pendingDeleteKey('challenges', c.id)],
+              )
+            : Object.values(st.habits).filter(
+                (h) =>
+                  !remoteIds.has(h.id) &&
+                  !known.has(h.id) &&
+                  !pending[pendingDeleteKey('habits', h.id)],
+              );
   if (localOnly.length === 0) return;
 
   const cutoff = lastCleanSyncAt(uid);
   const dropIds = new Set<string>();
-  const upload: Array<Task | Log | Note> = [];
+  const upload: Array<Task | Log | Note | Challenge | Habit> = [];
   for (const item of localOnly) {
     const clock =
       kind === 'tasks'
         ? taskClock(item as Task)
         : kind === 'logs'
           ? logClock(item as Log)
-          : noteClock(item as Note);
+          : kind === 'notes'
+            ? noteClock(item as Note)
+            : kind === 'challenges'
+              ? challengeClock(item as Challenge)
+              : habitClock(item as Habit);
     // Empty clock = never touched by the sync engine → always upload.
     if (cutoff && clock && clock <= cutoff) {
       dropIds.add(item.id);
@@ -641,13 +1010,27 @@ function applyRemoteProfile(data: DocumentData): number {
           createdAt: data.createdAt ?? s.profile.createdAt,
           updatedAt: data.updatedAt ?? s.profile.updatedAt,
           settings: {
+            dailyAvailability: data.settings?.dailyAvailability === undefined
+              ? s.profile.settings.dailyAvailability ?? {}
+              : normalizeAvailability(data.settings.dailyAvailability),
             defaultRatingThresholds: {
               badThreshold:
                 Number(data.settings?.defaultRatingThresholds?.badThreshold) ||
                 s.profile.settings.defaultRatingThresholds.badThreshold,
             },
+            notificationPreferences: data.settings?.notificationPreferences === undefined
+              ? s.profile.settings.notificationPreferences ?? {}
+              : normalizeReminderPreferences(data.settings.notificationPreferences),
             notificationsEnabled:
               data.settings?.notificationsEnabled ?? s.profile.settings.notificationsEnabled,
+            dailyGoalMinutes:
+              data.settings?.dailyGoalMinutes === undefined
+                ? s.profile.settings.dailyGoalMinutes
+                : typeof data.settings.dailyGoalMinutes === 'number' &&
+                    Number.isFinite(data.settings.dailyGoalMinutes) &&
+                    data.settings.dailyGoalMinutes > 0
+                  ? Math.round(data.settings.dailyGoalMinutes)
+                  : null,
           },
         },
       };
@@ -660,7 +1043,7 @@ function applyRemoteProfile(data: DocumentData): number {
 
 /** Query floor for a delta pull: the last high-water mark, padded back by
  *  the skew margin so client clocks that run fast don't create blind spots. */
-function pullFloor(kind: 'tasks' | 'logs' | 'notes' | 'deletions'): string {
+function pullFloor(kind: 'tasks' | 'logs' | 'notes' | 'challenges' | 'habits' | 'deletions'): string {
   const base = Date.parse(pullMarks[kind] ?? '');
   if (Number.isNaN(base)) return '';
   return new Date(base - PULL_SKEW_MARGIN_MS).toISOString();
@@ -668,7 +1051,7 @@ function pullFloor(kind: 'tasks' | 'logs' | 'notes' | 'deletions'): string {
 
 /** Fold the received docs' clocks into the collection's high-water mark. */
 function bumpPullMark(
-  kind: 'tasks' | 'logs' | 'notes' | 'deletions',
+  kind: 'tasks' | 'logs' | 'notes' | 'challenges' | 'habits' | 'deletions',
   docs: Array<{ id: string; data: DocumentData }>,
 ): void {
   const field = kind === 'logs' ? 'syncedAt' : kind === 'deletions' ? 'deletedAt' : 'updatedAt';
@@ -695,23 +1078,32 @@ export async function pullOnce(uid: string): Promise<{ pulled: number; clean: bo
   const tasksCol = collection(db, 'users', uid, 'tasks');
   const logsCol = collection(db, 'users', uid, 'logs');
   const notesCol = collection(db, 'users', uid, 'notes');
+  const challengesCol = collection(db, 'users', uid, 'challenges');
+  const habitsCol = collection(db, 'users', uid, 'habits');
   const deletionsCol = collection(db, 'users', uid, 'deletions');
 
-  const [tasksRes, logsRes, notesRes, deletionsRes, profileRes] = await Promise.allSettled([
-    getDocsFromServer(
-      query(tasksCol, where('updatedAt', '>', pullFloor('tasks')), orderBy('updatedAt')),
-    ),
-    getDocsFromServer(
-      query(logsCol, where('syncedAt', '>', pullFloor('logs')), orderBy('syncedAt')),
-    ),
-    getDocsFromServer(
-      query(notesCol, where('updatedAt', '>', pullFloor('notes')), orderBy('updatedAt')),
-    ),
-    getDocsFromServer(
-      query(deletionsCol, where('deletedAt', '>', pullFloor('deletions')), orderBy('deletedAt')),
-    ),
-    getDocFromServer(doc(db, 'users', uid)),
-  ]);
+  const [tasksRes, logsRes, notesRes, challengesRes, habitsRes, deletionsRes, profileRes] =
+    await Promise.allSettled([
+      getDocsFromServer(
+        query(tasksCol, where('updatedAt', '>', pullFloor('tasks')), orderBy('updatedAt')),
+      ),
+      getDocsFromServer(
+        query(logsCol, where('syncedAt', '>', pullFloor('logs')), orderBy('syncedAt')),
+      ),
+      getDocsFromServer(
+        query(notesCol, where('updatedAt', '>', pullFloor('notes')), orderBy('updatedAt')),
+      ),
+      getDocsFromServer(
+        query(challengesCol, where('updatedAt', '>', pullFloor('challenges')), orderBy('updatedAt')),
+      ),
+      getDocsFromServer(
+        query(habitsCol, where('updatedAt', '>', pullFloor('habits')), orderBy('updatedAt')),
+      ),
+      getDocsFromServer(
+        query(deletionsCol, where('deletedAt', '>', pullFloor('deletions')), orderBy('deletedAt')),
+      ),
+      getDocFromServer(doc(db, 'users', uid)),
+    ]);
 
   let pulled = 0;
   if (tasksRes.status === 'fulfilled') {
@@ -735,6 +1127,20 @@ export async function pullOnce(uid: string): Promise<{ pulled: number; clean: bo
   } else {
     console.warn('[firestore-sync] pull notes:', notesRes.reason);
   }
+  if (challengesRes.status === 'fulfilled') {
+    const docs = challengesRes.value.docs.map((d) => ({ id: d.id, data: d.data() }));
+    pulled += applyRemoteChallenges(docs);
+    bumpPullMark('challenges', docs);
+  } else {
+    console.warn('[firestore-sync] pull challenges:', challengesRes.reason);
+  }
+  if (habitsRes.status === 'fulfilled') {
+    const docs = habitsRes.value.docs.map((d) => ({ id: d.id, data: d.data() }));
+    pulled += applyRemoteHabits(docs);
+    bumpPullMark('habits', docs);
+  } else {
+    console.warn('[firestore-sync] pull habits:', habitsRes.reason);
+  }
   if (deletionsRes.status === 'fulfilled') {
     const docs = deletionsRes.value.docs.map((d) => ({ id: d.id, data: d.data() }));
     pulled += applyDeletionDocs(docs);
@@ -754,6 +1160,8 @@ export async function pullOnce(uid: string): Promise<{ pulled: number; clean: bo
     tasksRes.status === 'fulfilled' &&
     logsRes.status === 'fulfilled' &&
     notesRes.status === 'fulfilled' &&
+    challengesRes.status === 'fulfilled' &&
+    habitsRes.status === 'fulfilled' &&
     deletionsRes.status === 'fulfilled' &&
     profileRes.status === 'fulfilled';
   if (allFulfilled) {
@@ -769,7 +1177,7 @@ interface PushEntry {
 }
 
 /** Docs whose local change clock differs from what the cloud confirmed. */
-function collectDirty(kind: 'tasks' | 'logs' | 'notes'): PushEntry[] {
+function collectDirty(kind: 'tasks' | 'logs' | 'notes' | 'challenges' | 'habits'): PushEntry[] {
   const s = useAppStore.getState();
   const confirmed = pushedClocks[kind];
   const out: PushEntry[] = [];
@@ -780,8 +1188,14 @@ function collectDirty(kind: 'tasks' | 'logs' | 'notes'): PushEntry[] {
     for (const t of Object.values(s.tasks)) consider(t.id, taskToDoc(t), taskClock(t));
   } else if (kind === 'logs') {
     for (const l of Object.values(s.logs)) consider(l.id, logToDoc(l), logClock(l));
-  } else {
+  } else if (kind === 'notes') {
     for (const n of Object.values(s.notes)) consider(n.id, noteToDoc(n), noteClock(n));
+  } else if (kind === 'challenges') {
+    for (const c of Object.values(s.challenges))
+      consider(c.id, challengeToDoc(c), challengeClock(c));
+  } else {
+    for (const h of Object.values(s.habits))
+      consider(h.id, habitToDoc(h), habitClock(h));
   }
   return out;
 }
@@ -798,12 +1212,20 @@ async function pushAll(uid: string): Promise<{ pushed: number; clean: boolean }>
     tasks: collectDirty('tasks'),
     logs: collectDirty('logs'),
     notes: collectDirty('notes'),
+    challenges: collectDirty('challenges'),
+    habits: collectDirty('habits'),
   };
   // Tombstones awaiting cloud confirmation (offline deletes land here).
   const tombstones = Object.entries(useAppStore.getState().pendingDeletes).filter(
     ([key, t]) => deletionClocks[key] !== t.deletedAt,
   );
-  const total = plan.tasks.length + plan.logs.length + plan.notes.length + tombstones.length;
+  const total =
+    plan.tasks.length +
+    plan.logs.length +
+    plan.notes.length +
+    plan.challenges.length +
+    plan.habits.length +
+    tombstones.length;
   if (total === 0) return { pushed: 0, clean: true };
 
   const s = useAppStore.getState();
@@ -824,7 +1246,7 @@ async function pushAll(uid: string): Promise<{ pushed: number; clean: boolean }>
       })
       .then(() => undefined),
   ];
-  for (const kind of ['tasks', 'logs', 'notes'] as const) {
+  for (const kind of ['tasks', 'logs', 'notes', 'challenges', 'habits'] as const) {
     for (let i = 0; i < plan[kind].length; i += PUSH_BATCH) {
       const slice = plan[kind].slice(i, i + PUSH_BATCH);
       const batch = writeBatch(db);
@@ -845,7 +1267,7 @@ async function pushAll(uid: string): Promise<{ pushed: number; clean: boolean }>
   for (let i = 0; i < tombstones.length; i += PUSH_BATCH) {
     const slice = tombstones.slice(i, i + PUSH_BATCH);
     const batch = writeBatch(db);
-    for (const [key, t] of slice) {
+    for (const [, t] of slice) {
       batch.delete(doc(db, 'users', uid, t.kind, t.id));
       batch.set(doc(db, 'users', uid, 'deletions', DELETION_DOC_ID(t.kind, t.id)), {
         kind: t.kind,
@@ -964,16 +1386,24 @@ export function startFirestoreSync(uid: string, opts?: { freshSession?: boolean 
   if (fresh) {
     // New account session — forget any clock/mark state from the
     // previous account so the next sync runs full repair passes.
-    pushedClocks = { tasks: {}, logs: {}, notes: {} };
+    pushedClocks = { tasks: {}, logs: {}, notes: {}, challenges: {}, habits: {} };
     pullMarks = {};
     deletionClocks = {};
-    remoteDeleted = { tasks: new Set(), logs: new Set(), notes: new Set() };
+    remoteDeleted = {
+      tasks: new Set(),
+      logs: new Set(),
+      notes: new Set(),
+      challenges: new Set(),
+      habits: new Set(),
+    };
   }
   const db: Firestore = getFirebaseDb();
 
   const tasksCol = collection(db, 'users', uid, 'tasks');
   const logsCol = collection(db, 'users', uid, 'logs');
   const notesCol = collection(db, 'users', uid, 'notes');
+  const challengesCol = collection(db, 'users', uid, 'challenges');
+  const habitsCol = collection(db, 'users', uid, 'habits');
   const deletionsCol = collection(db, 'users', uid, 'deletions');
   const profileRef = doc(db, 'users', uid);
 
@@ -1032,6 +1462,42 @@ export function startFirestoreSync(uid: string, opts?: { freshSession?: boolean 
         delete pushedClocks.notes[id];
         writeDeletion(db, uid, 'notes', id, state.pendingDeletes);
         deleteDoc(doc(notesCol, id)).catch((e) => warnWriteFailureOnce('note delete', e));
+      }
+    }
+
+    for (const [id, c] of Object.entries(state.challenges)) {
+      if (prev.challenges[id] !== c) {
+        const clock = challengeClock(c);
+        setDoc(doc(challengesCol, id), challengeToDoc(c), { merge: true })
+          .then(() => {
+            pushedClocks.challenges[id] = clock;
+          })
+          .catch((e) => warnWriteFailureOnce('challenge', e));
+      }
+    }
+    for (const id of Object.keys(prev.challenges)) {
+      if (!state.challenges[id]) {
+        delete pushedClocks.challenges[id];
+        writeDeletion(db, uid, 'challenges', id, state.pendingDeletes);
+        deleteDoc(doc(challengesCol, id)).catch((e) => warnWriteFailureOnce('challenge delete', e));
+      }
+    }
+
+    for (const [id, h] of Object.entries(state.habits)) {
+      if (prev.habits[id] !== h) {
+        const clock = habitClock(h);
+        setDoc(doc(habitsCol, id), habitToDoc(h), { merge: true })
+          .then(() => {
+            pushedClocks.habits[id] = clock;
+          })
+          .catch((e) => warnWriteFailureOnce('habit', e));
+      }
+    }
+    for (const id of Object.keys(prev.habits)) {
+      if (!state.habits[id]) {
+        delete pushedClocks.habits[id];
+        writeDeletion(db, uid, 'habits', id, state.pendingDeletes);
+        deleteDoc(doc(habitsCol, id)).catch((e) => warnWriteFailureOnce('habit delete', e));
       }
     }
 
@@ -1114,6 +1580,50 @@ export function startFirestoreSync(uid: string, opts?: { freshSession?: boolean 
     ),
   );
 
+  // Challenges
+  let reconciledChallenges = false;
+  unsubs.push(
+    onSnapshot(
+      challengesCol,
+      (snap) => {
+        const removed = snap.docChanges().filter((c) => c.type === 'removed').map((c) => c.doc.id);
+        if (removed.length > 0) handleExternalDeletions('challenges', removed, db, uid);
+
+        const applied = applyRemoteChallenges(
+          snap.docs.map((d) => ({ id: d.id, data: d.data() })),
+        );
+        if (applied > 0) markSynced();
+
+        if (!reconciledChallenges && !snap.metadata.fromCache) {
+          reconciledChallenges = true;
+          reconcileLocalOnly('challenges', new Set(snap.docs.map((d) => d.id)), db, uid);
+        }
+      },
+      (error) => console.warn('[firestore-sync] challenges listener:', error),
+    ),
+  );
+
+  // Habits
+  let reconciledHabits = false;
+  unsubs.push(
+    onSnapshot(
+      habitsCol,
+      (snap) => {
+        const removed = snap.docChanges().filter((c) => c.type === 'removed').map((c) => c.doc.id);
+        if (removed.length > 0) handleExternalDeletions('habits', removed, db, uid);
+
+        const applied = applyRemoteHabits(snap.docs.map((d) => ({ id: d.id, data: d.data() })));
+        if (applied > 0) markSynced();
+
+        if (!reconciledHabits && !snap.metadata.fromCache) {
+          reconciledHabits = true;
+          reconcileLocalOnly('habits', new Set(snap.docs.map((d) => d.id)), db, uid);
+        }
+      },
+      (error) => console.warn('[firestore-sync] habits listener:', error),
+    ),
+  );
+
   // Profile
   unsubs.push(
     onSnapshot(
@@ -1168,19 +1678,23 @@ export function startFirestoreSync(uid: string, opts?: { freshSession?: boolean 
  *  mark their docs as cloud-confirmed so the next manual sync doesn't
  *  re-push them. */
 function uploadLocal(
-  kind: 'tasks' | 'logs' | 'notes',
-  docs: Array<Task | Log | Note>,
+  kind: 'tasks' | 'logs' | 'notes' | 'challenges' | 'habits',
+  docs: Array<Task | Log | Note | Challenge | Habit>,
   db: Firestore,
   uid: string,
 ): void {
-  const clockOf = (item: Task | Log | Note): string =>
+  const clockOf = (item: Task | Log | Note | Challenge | Habit): string =>
     kind === 'tasks'
       ? taskClock(item as Task)
       : kind === 'logs'
         ? logClock(item as Log)
-        : noteClock(item as Note);
+        : kind === 'notes'
+          ? noteClock(item as Note)
+          : kind === 'challenges'
+            ? challengeClock(item as Challenge)
+            : habitClock(item as Habit);
 
-  const commitBatch = (batch: WriteBatch, slice: Array<Task | Log | Note>) => {
+  const commitBatch = (batch: WriteBatch, slice: Array<Task | Log | Note | Challenge | Habit>) => {
     batch
       .commit()
       .then(() => {
@@ -1191,14 +1705,18 @@ function uploadLocal(
   };
 
   let batch = writeBatch(db);
-  let slice: Array<Task | Log | Note> = [];
+  let slice: Array<Task | Log | Note | Challenge | Habit> = [];
   for (const item of docs) {
     const data =
       kind === 'tasks'
         ? taskToDoc(item as Task)
         : kind === 'logs'
           ? logToDoc(item as Log)
-          : noteToDoc(item as Note);
+          : kind === 'notes'
+            ? noteToDoc(item as Note)
+            : kind === 'challenges'
+              ? challengeToDoc(item as Challenge)
+              : habitToDoc(item as Habit);
     batch.set(doc(db, 'users', uid, kind, item.id), data, { merge: true });
     slice.push(item);
     if (slice.length === PUSH_BATCH) {

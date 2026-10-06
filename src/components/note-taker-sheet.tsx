@@ -12,7 +12,8 @@ import {
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { selectSortedActiveTasks, useAppStore } from '@/store/use-app-store';
+import { useAppStore } from '@/store/use-app-store';
+import { tasksForDay } from '@/lib/date-scope';
 import { toast } from 'sonner';
 import { dateKeyOf, friendlyDayLabel, parseDayKey, timeOfDay, todayKey } from '@/lib/format';
 import { iconMeta, taskColorMeta } from '@/lib/task-style';
@@ -70,7 +71,7 @@ export function NoteTakerSheet() {
 
   return (
     <FullScreenModal open={open} onOpenChange={(o) => !o && closeNoteTaker()}>
-      <ModalContent data-testid="note-taker-sheet">
+      <ModalContent variant="overlay" className="h-[min(44rem,calc(100dvh-2rem))]" data-testid="note-taker-sheet">
         {open && (
           <NoteTakerFields
             key={presetTaskId ?? 'quick'}
@@ -94,6 +95,8 @@ function NoteTakerFields({
   const logs = useAppStore((s) => s.logs);
   const addNote = useAppStore((s) => s.addNote);
   const aiEnabled = useAppStore((s) => s.aiEnabled);
+  const contextDate = useAppStore((s) => s.noteTakerDateKey);
+  const initialDate = contextDate && contextDate <= todayKey() ? contextDate : todayKey();
 
   const [text, setText] = useState('');
   /** Pre-save draft review — the review's target while the note is unsaved. */
@@ -102,15 +105,15 @@ function NoteTakerFields({
   const [linkedTaskId, setLinkedTaskId] = useState<string | null>(presetTaskId ?? null);
   /** Day the linked task belongs to — captured at selection time. */
   const [linkedDateKey, setLinkedDateKey] = useState<string | null>(
-    presetTaskId != null ? todayKey() : null,
+    presetTaskId != null ? contextDate ?? todayKey() : null,
   );
   const [linkTouched, setLinkTouched] = useState(presetTaskId != null);
   /** Day being browsed in the picker (defaults to today). */
-  const [browseDateKey, setBrowseDateKey] = useState(todayKey());
+  const [browseDateKey, setBrowseDateKey] = useState(initialDate);
   /** Day the note itself is filed under — today unless back-filled. */
-  const [noteDateKey, setNoteDateKey] = useState(todayKey());
+  const [noteDateKey, setNoteDateKey] = useState(initialDate);
 
-  const tasks = useMemo(() => selectSortedActiveTasks(tasksRecord), [tasksRecord]);
+  const tasks = useMemo(() => tasksForDay(tasksRecord, logs, browseDateKey), [tasksRecord, logs, browseDateKey]);
 
   const browseIsToday = isToday(parseDayKey(browseDateKey));
   const minDateKey = dateKeyOf(addDays(new Date(), -MAX_LOOKBACK_DAYS));
@@ -128,6 +131,10 @@ function NoteTakerFields({
     if (next < minDateKey || next > todayKey()) return;
     setNoteDateKey(next);
     setBrowseDateKey(next);
+    if (linkedDateKey !== next) {
+      setLinkedTaskId(null);
+      setLinkedDateKey(null);
+    }
   };
 
   /** Latest attempt per task on the browsed day (logs are day-bucketed). */
@@ -350,7 +357,7 @@ function NoteTakerFields({
                   Link to a task
                 </Label>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Optional — any task, today or another day
+                  Optional — tasks from the chosen day
                 </p>
               </div>
               <Switch
@@ -399,7 +406,7 @@ function NoteTakerFields({
 
                 {tasks.length === 0 ? (
                   <p className="px-3 py-4 text-sm text-muted-foreground">
-                    No tasks yet — save the note as-is, or plan one first.
+                    No tasks for {friendlyDayLabel(browseDateKey).toLowerCase()}. You can save a note without a task.
                   </p>
                 ) : (
                   <ul className="max-h-[240px] overflow-y-auto overscroll-contain py-1">
