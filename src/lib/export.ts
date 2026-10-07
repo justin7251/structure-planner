@@ -40,6 +40,9 @@ const CSV_COLUMNS = [
   'actual_min',
   'rating',
   'entry_mode',
+  'expected_outcome',
+  'actual_outcome',
+  'outcome_status',
 ] as const;
 
 function csvField(value: string | number | null | undefined): string {
@@ -66,6 +69,9 @@ export function buildExportCsv(logs: Log[]): string {
         l.actualDurationSeconds != null ? Math.round(l.actualDurationSeconds / 60) : '',
         l.rating ?? '',
         l.entryMode,
+        l.expectedOutcome ?? '',
+        l.actualOutcome ?? '',
+        l.outcomeStatus ?? '',
       ]
         .map(csvField)
         .join(',')
