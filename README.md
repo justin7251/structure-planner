@@ -1,33 +1,63 @@
 # Structure Planner
 
-A daily planning PWA in the spirit of [structured.app](https://structured.app): lay your day
-on a 24-hour timeline, time every task with a drift-proof clock, and reflect honestly on how
-it went. Built to sharpen your time-estimation instincts — the app remembers what you
-*planned* versus what *actually happened*, and shows you the gap.
+A local-first planner for turning available time into focused work and visible achievements.
+The [project plan](docs/PROJECT_PLAN.md) records the product direction.
 
-## Features
+## Current workflow
 
-- **24-hour timeline** — tasks are colored blocks you can drag to reschedule and resize;
-  tap an empty hour to create a task pre-filled at that slot. Anytime tasks live below the grid.
-- **Drift-proof timer** — elapsed time is computed from timestamps (`Date.now() - startedAt`),
-  so a refresh, a background tab, or a killed app never loses a second.
-- **Honest ratings** — when you stop a timer the app suggests Excellent / Bad / Lazy from
-  your real numbers against your own thresholds (tunable 1.1×–3.0×). You confirm or override;
-  the suggestion is always preserved.
-- **Note Taker** — a quick-capture button (pen FAB) for one-line reflections: save a
-  standalone quick note in two taps, or flip the toggle to link it to **any** task —
-  today's or another day's (arrow through the day picker; completed tasks show their
-  finish time, pending ones their slot). Linked notes also surface on the task's action
-  modal; everything syncs to the `notes` subcollection when signed in.
-- **Calm task form** — the create/edit modal leads with what the task *is* (title, detail,
-  schedule, duration). Its look is opt-in: tap the colored banner to change color, tap the
-  glyph to change the icon — both pickers stay hidden until asked for.
-- **Insights** — a 14-day trend of your estimate ratio, plus per-day history and a
-  rate-later queue for sessions you don't want to grade yet.
-- **Offline-first** — everything works with zero network. Data lives in `localStorage`
-  (Zustand persist); Firestore (when configured) is a synced mirror, not a dependency.
-- **Google sign-in + Firestore sync** — optional. Sign in and your tasks, logs, notes, and
-  profile mirror to your own Firebase project, isolated per user.
+- **Weekly:** opens on **Today**, putting unfinished work first: one next task and compact
+  rows for the rest. Finished work stays collapsed after the task list. Tasks, Timeline,
+  and Challenges have a switch near the top. Timeline starts at 04:00. Tasks
+  without a day live in **For later** here; there is no separate Inbox screen.
+- **Achievements:** see a finished-task total, a day-by-day view, and three recent achievements.
+  Tap a day or See all for more detail. Full history is available through an explicit action.
+- **Settings:** account/sync, time alerts, reminders, AI, appearance, exports, and data controls.
+
+Notification settings include separate switches for upcoming tasks (10 minutes before),
+start reminders, completion follow-ups (15 minutes after the planned end), daily check-ins
+(noon, 5pm and 8pm, plus planning reminders), and timer alerts. The main switch turns all
+notifications off while keeping these choices. Completed work is excluded from reminders;
+simultaneous prompts are grouped, and delivered prompts are remembered across refreshes.
+Web reminders need a running app and browser permission; returning to the app checks the
+latest missed prompts rather than replaying every earlier alert.
+
+The main flow is **Add task → Start → Done**. The **+** button opens a compact overlay
+with today or the selected day chosen by default. Save a quick task immediately, or choose
+**Make smaller steps** and answer **What do you want to finish?**
+Steps can have estimates and substeps; child durations are counted once. AI can suggest
+a draft checklist for review. A star icon opens the user-chosen importance options; the app
+does not infer importance from a task name. Schedule/repeat options stay in expandable
+sections. Time estimates belong to tasks; Weekly has no daily time-budget counter.
+The UI uses plain words rather than MIT/LIT labels.
+
+Note links and manual time pickers show tasks from their chosen day. Task-detail notes
+show that day, and sessions show that week. See the [date-scope review](docs/DATE_SCOPE_REVIEW.md)
+for the findings, compatibility rules, and regression coverage.
+
+During execution, **Do this now** highlights the next step. Progress and timestamp-based
+timer sessions survive refreshes. Larger tasks finish with a simple review: **I finished it**,
+**I did some of it**, or **I did something different**. Partial results keep the task open. Quick tasks
+can be completed directly, including without a timer.
+
+Add note, AI, the compact timer, and navigation share one bottom dock. In Weekly, the
+three quick actions align to the app's right edge. New planners start
+empty; the UI contains no preset task examples. Existing saved work is preserved.
+
+## Checks
+
+Checks were run with Node 24:
+
+```sh
+npm test
+npm run lint
+npx tsc --noEmit
+npm run build:static
+```
+
+With the local app running, `npm run test:browser` runs the core workflow in an isolated
+headless Chrome/Edge profile and captures phone/desktop screenshots under `.planner-check/`.
+Set `CHROME_PATH` if the browser is not in its standard Windows install location.
+AI provider requests and live Firebase sync require separate configured-service checks.
 
 ## Quick start
 
@@ -87,9 +117,11 @@ Firebase console → **Authentication** → **Sign-in method** → enable:
 
 ### 4. Add your domain to Authorized domains
 
-**Authentication** → **Settings** → **Authorized domains** → add the exact origin you open
-the app from (e.g. `localhost:3000` or your preview/deploy domain). If the domain is missing,
-sign-in fails with a descriptive error that names the origin to add.
+**Authentication** > **Settings** > **Authorized domains**: add the hostname you use,
+for example `localhost` (without `http://` or `:3000`) or your deployment hostname.
+For local development Google sign-in opens a popup; allow popups for localhost.
+Hosted deployments retain the redirect flow. Localhost uses a popup to avoid
+cross-domain redirect recovery failures caused by browser storage restrictions.
 
 ### 5. Create the Firestore database
 
@@ -119,6 +151,22 @@ Everything else in the project is unreachable from clients.
 - Firestore's persistent local cache (IndexedDB, multi-tab) queues writes made offline and
   replays them on reconnect.
 - Failures degrade gracefully: worst case you lose cloud sync, never local functionality.
+
+## AI assistance (optional, bring your own key)
+
+Two optional, **off-by-default** features use **your own** OpenAI-compatible API key
+(BYOK): **note review** (flags unclear wording, grammar, and spelling) and the **plan
+builder** (Sparkles FAB → turns a goal into dated sessions). Calls go directly from the
+browser to the configured endpoint — there is no shared key or server.
+
+Enable it in **Settings → AI assistance**, then paste a key. The key is stored only in
+this browser (`localStorage`, `structure-planner:ai:key`) and is never synced. Review and
+plan share one URL/model, set at build time via `NEXT_PUBLIC_AI_API_URL`,
+`NEXT_PUBLIC_AI_MODEL`, and `NEXT_PUBLIC_AI_TIMEOUT_MS`, and a daily cap of 20 AI requests
+applies to both.
+
+Full documentation — setup, privacy, validation rules, transport/retries, error codes,
+performance, and troubleshooting — lives in **[`docs/ai/README.md`](./docs/ai/README.md)**.
 
 ## Production build
 
@@ -303,19 +351,22 @@ build.
 
 - **Single route** — the whole app lives at `/` (landing ⇄ app is a state gate, not
   routing), keeping the surface ready for a future Capacitor wrapper.
-- **Sign-in is redirect-only** — Google sign-in always uses a full-page redirect; there are
-  no popups anywhere in the app. Popups are blocked or break silently in installed PWAs,
-  iOS Safari, and supervised (Family Link) browsers, while the redirect works in all of
-  them and funnels every failure into one consistent explanation card.
+- **Google sign-in** uses a popup on loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
+  and a full-page redirect on hosted deployments. Popup failures show a retry hint;
+  a missing redirect session does not identify a Family Link restriction.
 - **Back to the start page** — a door icon sits on the Today header and a *Back to start*
   button on the Settings header; both always return to the landing page. Signed-out users
   (demo/local mode) leave directly — data stays on the device. Signed-in users confirm a
   sign-out first (cloud data is untouched; signing back in restores it).
-- **Plan ahead** — every task has a day: *Today / Tomorrow / Pick a date / Any day* in the
-  task form. Tasks planned for later days show under **Today → Coming up** and on their day
-  in **Overview** (tap any calendar day → its plan + *Add a task for this day*). *Any day*
-  keeps the pre-v14 behavior (task stays on Today's timeline until done) so existing plans
-  never move.
+- **Plan ahead** — the task form offers *Inbox / Today / Tomorrow / Pick a date / Any day*,
+  and new tasks start on **Inbox** so scheduling is never required. Tasks planned for later
+  days show under **Today → Coming up**, on their day in the **Week** plan, and in **Overview**
+  (opened from the Today date header or Week's *Month* button). *Any day* keeps the pre-v14
+  behavior (task stays on Today's timeline until done) so existing plans never move. *Inbox* is
+  different: captured tasks have no day at all and stay off Today until you schedule or start them.
+- **Repeat** — the task form's Repeat chips turn a task into a habit: *Once / Every day /
+  Weekdays / Weekly*. The selected day becomes the start day, and occurrences roll three weeks
+  ahead. Deleting one occurrence skips that date; *Stop repeating* keeps the tasks as one-offs.
 - **Demo data** — Settings → Data can load a demo dataset or reset everything. Demo data
   is never seeded for signed-in users, so a fresh cloud account starts clean.
 - **Prisma/SQLite** (`db/custom.db`, `prisma/schema.prisma`) is present for the legacy API
